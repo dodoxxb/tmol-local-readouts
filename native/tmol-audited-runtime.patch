@@ -1,0 +1,3251 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 7c01c8b6a1be280b0f316e6151c4061d18146d62..fd20c4499f47d9dacd75213b65a6b14cf139b588 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -41,6 +41,26 @@ scores = scorer(pose.coords)  # One weighted total per pose, in TMol score units
+ - Batch similarly sized structures. Synchronize CUDA timings and record device,
+   versions, seeds, thread counts, and peak memory for reproducible comparisons.
+ 
++## Per-residue row scoring
++
++`term.render_residue_scoring_module(pose)` returns a module whose forward
++produces `[n_terms, n_poses, max_n_blocks]` rows: each block receives its
++diagonal subtotals in full and half of every off-diagonal subtotal it
++participates in, so rows sum back to the pairwise total. The reference
++reconciliation for tests and benchmarks is
++`tmol.ops._score_utils.per_residue_block_pair_energies`.
++
++- Native row readout avoids materializing `[n_terms, n_poses, L, L]` pair
++  matrices. LJ/LK, elec, hbond, and lk_ball implement it on CPU and CUDA;
++  Metal (MPS) rejects residue output explicitly rather than scoring the
++  wrong shape.
++- Backward keeps the pair-mode kernel; residue cotangents are folded into
++  pair cotangents (`(W[b1] + W[b2]) / 2` per stored cell) at the op
++  boundary.
++- Row tests live in `tmol/tests/score/<term>/test_residue_rows.py` and run
++  on both devices: they check row semantics, conservation, VJP against the
++  whole-pose path, batch invariance, and the scoring-module container.
++
+ ## Changing TMol itself
+ 
+ Read [the development skill](skills/tmol-develop/SKILL.md) before implementation
+diff --git a/tmol/score/_energy_term.py b/tmol/score/_energy_term.py
+index 406c8594e247e5dc0a12852aab8a9202249025d1..ea0acb556292a3645e3ddef614f0885b88149fbc 100644
+--- a/tmol/score/_energy_term.py
++++ b/tmol/score/_energy_term.py
+@@ -197,6 +197,20 @@ class EnergyTerm:
+             self.get_block_neighbor_cutoff(),
+         )
+ 
++    def render_residue_scoring_module(self, pose_stack: PoseStack):
++        if self.pose_score_term_is_invariant_zero(pose_stack):
++            return ZeroTermPoseScoringModule(
++                self.class_name(),
++                len(self.score_types()),
++                pose_stack.n_poses,
++                pose_stack.device,
++                residue_rows=True,
++                max_n_blocks=pose_stack.max_n_blocks,
++            )
++        raise NotImplementedError(
++            f"{self.class_name()} does not implement per-residue row scoring"
++        )
++
+     def render_rotamer_scoring_module(
+         self, pose_stack: PoseStack, rotamer_set: RotamerSet
+     ):
+diff --git a/tmol/score/_score_function.py b/tmol/score/_score_function.py
+index a4ed1c3fb3b1b21983090a68ab0c0a60980d3891..cf4c93593ab26643a279461c5bfd1929e42d3a93 100644
+--- a/tmol/score/_score_function.py
++++ b/tmol/score/_score_function.py
+@@ -763,6 +763,22 @@ class ScoreFunction:
+         ]
+         return BlockPairScoringModule(self.weights_tensor(), term_modules)
+ 
++    def render_residue_scoring_module(self, pose_stack: PoseStack) -> "ResidueScoringModule":
++        """Render a callable that returns weighted per-residue-block rows.
++
++        Each returned row holds a residue's share of the pairwise totals:
++        a block receives its whole intra-block subtotal plus half of every
++        off-diagonal block-pair subtotal it participates in, so rows sum
++        back to the block-pair energies. Every enabled term must implement
++        residue-row rendering; terms that do not raise
++        ``NotImplementedError`` from their term-level renderer.
++        """
++        self.pre_work_initialization(pose_stack)
++        term_modules = [
++            t.render_residue_scoring_module(pose_stack) for t in self.all_terms()
++        ]
++        return ResidueScoringModule(self.weights_tensor(), term_modules)
++
+     def render_rotamer_scoring_module(
+         self,
+         pose_stack: PoseStack,
+@@ -2125,6 +2141,43 @@ class BlockPairScoringModule:
+         )
+ 
+ 
++class ResidueScoringModule:
++    """Rendered energy modules that retain per-residue-block row scores.
++
++    Calls return weighted energies shaped ``[n_poses, max_n_blocks]``
++    (``[n_score_types, n_poses, max_n_blocks]`` with ``sum_terms=False``).
++    """
++
++    def __init__(
++        self,
++        weights: Tensor[torch.float32][:],
++        term_modules: Sequence[torch.nn.Module],
++    ):
++        self.weights = torch.nn.Parameter(
++            weights.unsqueeze(1).unsqueeze(1), requires_grad=False
++        )
++        self.term_modules = tuple(term_modules)
++        self._has_trainable_term_parameters = any(
++            parameter.requires_grad
++            for term in self.term_modules
++            for parameter in term.parameters()
++        )
++
++    def __call__(
++        self,
++        coords: torch.Tensor,
++        sum_terms: bool = True,
++        apply_weights: bool = True,
++    ) -> torch.Tensor:
++        if not torch.is_grad_enabled() and coords.requires_grad:
++            coords = coords.detach()
++        unweighted = torch.cat([term(coords) for term in self.term_modules], dim=0)
++        weighted = unweighted.mul_(self.weights) if apply_weights else unweighted
++        summed = torch.sum(weighted, dim=0) if sum_terms else weighted
++
++        return summed
++
++
+ class _FusedLJLKAndElecRotamerFunction(torch.autograd.Function):
+     """Differentiate the compact fused table by one fused recomputation."""
+ 
+diff --git a/tmol/score/common/_scoring_module.py b/tmol/score/common/_scoring_module.py
+index ab696e2080a8c9e7ecb0ece4fd1be36df8614358..f108629df4b8dd44cb027fd6c30499de1ec7946c 100644
+--- a/tmol/score/common/_scoring_module.py
++++ b/tmol/score/common/_scoring_module.py
+@@ -42,12 +42,23 @@ class ZeroTermPoseScoringModule(torch.nn.Module):
+     energies.
+     """
+ 
+-    def __init__(self, classname, n_score_types, n_poses, device, max_n_blocks=None):
++    def __init__(
++        self,
++        classname,
++        n_score_types,
++        n_poses,
++        device,
++        max_n_blocks=None,
++        residue_rows=False,
++    ):
+         super().__init__()
+         self.classname = classname
+         shape = [n_score_types, n_poses]
+         if max_n_blocks is not None:
+-            shape.extend([max_n_blocks, max_n_blocks])
++            if residue_rows:
++                shape.append(max_n_blocks)
++            else:
++                shape.extend([max_n_blocks, max_n_blocks])
+         self.shape = tuple(shape)
+         self.register_buffer(
+             "_zero_f32", torch.zeros((), dtype=torch.float32, device=device)
+@@ -85,21 +96,25 @@ class TermScoringModule(torch.nn.Module):
+ 
+         self.term_score_poses = term_score_poses
+ 
+-    def _build_static_tails(self, block_pair_scoring: bool) -> None:
++    def _build_static_tails(self, output_flags: tuple) -> None:
+         # Pre-build the non-coordinate argument list used by every forward.
+         # Float64 scoring is mainly used by gradcheck, so defer those copies
+         # until a float64 input actually arrives.
++        self._n_output_flags = len(output_flags)
+         tail = list(self.common_parameters) + list(self.term_parameters)
+-        self._static_tail_f32 = tuple(tail) + (block_pair_scoring,)
++        self._static_tail_f32 = tuple(tail) + tuple(output_flags)
+         self._static_tail_f64 = None
+ 
+     def _static_tail_for_coords(self, coords: torch.Tensor) -> tuple[object, ...]:
+         if coords.dtype != torch.float64:
+             return self._static_tail_f32
+         if self._static_tail_f64 is None:
+-            tail_f64 = list(self._static_tail_f32[:-1])
++            n_flags = self._n_output_flags
++            tail_f64 = list(self._static_tail_f32[:-n_flags])
+             _convert_float64(tail_f64)
+-            self._static_tail_f64 = tuple(tail_f64) + (self._static_tail_f32[-1],)
++            self._static_tail_f64 = tuple(tail_f64) + tuple(
++                self._static_tail_f32[-n_flags:]
++            )
+         return self._static_tail_f64
+ 
+     def add_parameters(self, table, params):
+@@ -154,18 +169,22 @@ class TermWholePoseScoringModule(TermPoseScoringModule):
+         term_score_poses,
+         block_neighbor_cutoff=None,
+         score_only_in_no_grad=False,
++        extra_tail_args=(),
+     ):
+         super(TermWholePoseScoringModule, self).__init__(
+             classname, pose_stack, term_parameters, term_score_poses
+         )
+         self.block_neighbor_cutoff = block_neighbor_cutoff
+         self.score_only_in_no_grad = score_only_in_no_grad
++        # Trailing op arguments after shared_block_neighbors, for ops whose
++        # signature grew; every caller passes them explicitly.
++        self._extra_tail_args = tuple(extra_tail_args)
+         self._neighbor_block_type_n_atoms = pose_stack.packed_block_types.n_atoms
+         self.register_buffer(
+             "_empty_block_neighbors",
+             torch.empty((0,), dtype=torch.int32, device=pose_stack.device),
+         )
+-        self._build_static_tails(False)
++        self._build_static_tails((False,))
+ 
+     def forward(
+         self,
+@@ -186,13 +205,14 @@ class TermWholePoseScoringModule(TermPoseScoringModule):
+         ):
+             flat = flat.detach()
+         tail = self._static_tail_for_coords(coords)
+-        if self.block_neighbor_cutoff is not None:
++        if self.block_neighbor_cutoff is not None or self._extra_tail_args:
+             if shared_block_neighbors is None:
+                 shared_block_neighbors = self._empty_block_neighbors
+             scores, _ = self.term_score_poses(
+                 flat,
+                 *tail,
+                 shared_block_neighbors,
++                *self._extra_tail_args,
+             )
+             return scores
+         # ignore the dispatch_indices return tensor
+@@ -224,16 +244,18 @@ class TermBlockPairScoringModule(TermPoseScoringModule):
+         term_parameters,
+         term_score_poses,
+         block_neighbor_cutoff=None,
++        extra_tail_args=(),
+     ):
+         super(TermBlockPairScoringModule, self).__init__(
+             classname, pose_stack, term_parameters, term_score_poses
+         )
+         self.block_neighbor_cutoff = block_neighbor_cutoff
++        self._extra_tail_args = tuple(extra_tail_args)
+         self.register_buffer(
+             "_empty_block_neighbors",
+             torch.empty((0,), dtype=torch.int32, device=pose_stack.device),
+         )
+-        self._build_static_tails(True)
++        self._build_static_tails((True,))
+ 
+     def forward(
+         self,
+@@ -241,17 +263,53 @@ class TermBlockPairScoringModule(TermPoseScoringModule):
+     ):
+         flat = coords.flatten(start_dim=0, end_dim=-2)
+         tail = self._static_tail_for_coords(coords)
+-        if self.block_neighbor_cutoff is not None:
++        if self.block_neighbor_cutoff is not None or self._extra_tail_args:
+             scores, _ = self.term_score_poses(
+                 flat,
+                 *tail,
+                 self._empty_block_neighbors,
++                *self._extra_tail_args,
+             )
+             return scores
+         scores, _ = self.term_score_poses(flat, *tail)
+         return scores
+ 
+ 
++class TermResidueScoringModule(TermPoseScoringModule):
++    """Per-residue row scoring: (n_terms, n_poses, max_n_blocks)."""
++
++    def __init__(
++        self,
++        classname,
++        pose_stack,
++        term_parameters,
++        term_score_poses,
++    ):
++        super(TermResidueScoringModule, self).__init__(
++            classname, pose_stack, term_parameters, term_score_poses
++        )
++        self.register_buffer(
++            "_empty_block_neighbors",
++            torch.empty((0,), dtype=torch.int32, device=pose_stack.device),
++        )
++        self._build_static_tails((False,))
++
++    def forward(
++        self,
++        coords,
++    ):
++        flat = coords.flatten(start_dim=0, end_dim=-2)
++        tail = self._static_tail_for_coords(coords)
++        scores, _ = self.term_score_poses(
++            flat,
++            *tail,
++            self._empty_block_neighbors,
++            True,
++        )
++        return scores
++
++
++
+ class TermRotamerScoringModule(TermScoringModule):
+     def __init__(
+         self,
+@@ -307,7 +365,7 @@ class TermRotamerScoringModule(TermScoringModule):
+             "_empty_dispatch_indices",
+             torch.empty((0, 0), dtype=torch.int32, device=rotamer_set.coords.device),
+         )
+-        self._build_static_tails(True)
++        self._build_static_tails((True,))
+ 
+     def forward(self, coords, shared_dispatch_indices=None):
+         """Return (scores, indices) without creating any sparse tensor.
+diff --git a/tmol/score/elec/_elec_energy_term.py b/tmol/score/elec/_elec_energy_term.py
+index 0845e365bbb238e0638177ce5a2f955c284a03a0..6f9ce7705f27aeed243c8f0585d041f119c57afa 100644
+--- a/tmol/score/elec/_elec_energy_term.py
++++ b/tmol/score/elec/_elec_energy_term.py
+@@ -263,6 +263,79 @@ class ElecEnergyTerm(AtomTypeDependentTerm, BondDependentTerm):
+ 
+         return _elec_pose_scores
+ 
++    def render_whole_pose_scoring_module(self, pose_stack: PoseStack):
++        from tmol.score.common._scoring_module import (
++            TermWholePoseScoringModule,
++            ZeroTermPoseScoringModule,
++        )
++
++        if self.pose_score_term_is_invariant_zero(pose_stack):
++            return ZeroTermPoseScoringModule(
++                self.class_name(),
++                len(self.score_types()),
++                pose_stack.n_poses,
++                pose_stack.device,
++            )
++        return TermWholePoseScoringModule(
++            self.class_name(),
++            pose_stack,
++            self.get_score_term_attributes(pose_stack),
++            self.get_pose_score_term_function(),
++            self.get_block_neighbor_cutoff(),
++            score_only_in_no_grad=self.score_only_in_no_grad,
++            extra_tail_args=(False,),
++        )
++
++    def render_block_pair_scoring_module(
++        self, pose_stack: PoseStack, *, interaction_only: bool = False
++    ):
++        from tmol.score.common._scoring_module import (
++            TermBlockPairScoringModule,
++            ZeroTermPoseScoringModule,
++        )
++
++        if self.pose_score_term_is_invariant_zero(pose_stack) or (
++            interaction_only
++            and self.block_pair_score_term_is_invariant_zero_off_diagonal(pose_stack)
++        ):
++            return ZeroTermPoseScoringModule(
++                self.class_name(),
++                len(self.score_types()),
++                pose_stack.n_poses,
++                pose_stack.device,
++                pose_stack.max_n_blocks,
++            )
++        return TermBlockPairScoringModule(
++            self.class_name(),
++            pose_stack,
++            self.get_score_term_attributes(pose_stack),
++            self.get_pose_score_term_function(),
++            self.get_block_neighbor_cutoff(),
++            extra_tail_args=(False,),
++        )
++
++    def render_residue_scoring_module(self, pose_stack: PoseStack):
++        from tmol.score.common._scoring_module import (
++            TermResidueScoringModule,
++            ZeroTermPoseScoringModule,
++        )
++
++        if self.pose_score_term_is_invariant_zero(pose_stack):
++            return ZeroTermPoseScoringModule(
++                self.class_name(),
++                len(self.score_types()),
++                pose_stack.n_poses,
++                pose_stack.device,
++                residue_rows=True,
++                max_n_blocks=pose_stack.max_n_blocks,
++            )
++        return TermResidueScoringModule(
++            self.class_name(),
++            pose_stack,
++            self.get_score_term_attributes(pose_stack),
++            self.get_pose_score_term_function(),
++        )
++
+     def get_rotamer_score_term_function(self):
+         from tmol.score.elec.potentials._compiled import _elec_rotamer_scores_shared
+ 
+diff --git a/tmol/score/elec/potentials/compiled.ops.cpp b/tmol/score/elec/potentials/compiled.ops.cpp
+index 73500eab4243fd8616e183d1895fbaa25e69595e..142c17041eef75cba30d615e31efdc67bc1aa5e8 100644
+--- a/tmol/score/elec/potentials/compiled.ops.cpp
++++ b/tmol/score/elec/potentials/compiled.ops.cpp
+@@ -58,7 +58,8 @@ class ElecPoseScoreOp
+       Tensor global_params,
+       double max_dis,  // host scalar; needed by detect-neighbors call
+       bool output_block_pair_energies,
+-      Tensor shared_compact_block_neighbors) {
++      Tensor shared_compact_block_neighbors,
++      bool output_block_residue_energies) {
+     tmol::native::Tensor score;
+     tmol::native::Tensor dscore_dcoords;
+     tmol::native::Tensor block_neighbors;
+@@ -106,7 +107,8 @@ class ElecPoseScoreOp
+                   (Real)max_dis,
+                   TCAST(shared_compact_block_neighbors),
+                   output_block_pair_energies,
+-                  rot_coords.requires_grad());
++                  rot_coords.requires_grad(),
++                  output_block_residue_energies);
+ 
+           score = std::get<0>(result).tensor;
+           dscore_dcoords = std::get<1>(result).tensor;
+@@ -115,8 +117,10 @@ class ElecPoseScoreOp
+                                 : std::get<2>(result).tensor;
+         }));
+ 
+-    if (output_block_pair_energies) {
+-      // save inputs for deriv call in backwards
++    if (output_block_pair_energies || output_block_residue_energies) {
++      // save inputs for deriv call in backwards (the residue-row mode
++      // reuses the same recomputation: its cotangents are folded into
++      // pair cotangents before the backward dispatch)
+       auto max_n_rots_per_pose_tp =
+           TPack<Int, 1, tmol::Device::CPU>::full(1, max_n_rots_per_pose);
+       ctx->save_for_backward(
+@@ -147,6 +151,10 @@ class ElecPoseScoreOp
+            block_type_all_atoms_ligand_typed,
+            global_params,
+            block_neighbors});
++      if (output_block_residue_energies) {
++        // (1, npose, len, 1) -> (1, npose, len)
++        score = score.reshape({score.size(0), score.size(1), score.size(2)});
++      }
+     } else {
+       score = score.reshape(
+           {score.size(0), score.size(1)});  // remove final 2 "dummy" dims
+@@ -160,7 +168,7 @@ class ElecPoseScoreOp
+   }
+ 
+   static tensor_list backward(AutogradContext* ctx, tensor_list grad_outputs) {
+-    tensor_list gradients(26);
++    tensor_list gradients(27);
+     if (!grad_outputs[0].defined()) {
+       return gradients;
+     }
+@@ -217,6 +225,17 @@ class ElecPoseScoreOp
+       using Int = int32_t;
+ 
+       auto dTdV = grad_outputs[0];
++      if (dTdV.dim() == 3) {
++        // Residue-row cotangents [1, poses, len]: fold them into the
++        // equivalent block-pair cotangents. Row b receives the whole
++        // diagonal subtotal and half of every off-diagonal subtotal it
++        // participates in, so the cotangent of stored cell (b1, b2) is
++        // (W[b1] + W[b2]) / 2. The backward kernel only reads stored
++        // upper-triangle cells, so the mirrored cells of the symmetric
++        // formula are never consulted.
++        auto w = dTdV.unsqueeze(-1);
++        dTdV = (w + w.transpose(-1, -2)) * 0.5;
++      }
+ 
+       TMOL_DISPATCH_FLOATING_DEVICE(
+           rot_coords.options(), "elec_pose_score_backward", ([&] {
+@@ -555,7 +574,8 @@ std::vector<Tensor> elec_pose_scores_op(
+     Tensor global_params,
+     double max_dis,
+     bool output_block_pair_energies,
+-    Tensor shared_compact_block_neighbors) {
++    Tensor shared_compact_block_neighbors,
++    bool output_block_residue_energies) {
+   return ElecPoseScoreOp<DispatchMethod>::apply(
+       rot_coords,
+       rot_coord_offset,
+@@ -585,7 +605,8 @@ std::vector<Tensor> elec_pose_scores_op(
+       global_params,
+       max_dis,
+       output_block_pair_energies,
+-      shared_compact_block_neighbors);
++      shared_compact_block_neighbors,
++      output_block_residue_energies);
+ }
+ 
+ template <template <tmol::Device> class DispatchMethod>
+diff --git a/tmol/score/elec/potentials/elec_kernels.hh b/tmol/score/elec/potentials/elec_kernels.hh
+index 184ef7e3d0e7dbdbd8ae20ae950bb1be563374ac..c0592fb900ab810ce28e2d3f6fbc2ab224965740 100644
+--- a/tmol/score/elec/potentials/elec_kernels.hh
++++ b/tmol/score/elec/potentials/elec_kernels.hh
+@@ -308,6 +308,52 @@ using tmol::portable::Vec;
+         reduce_energies, lane);                                         \
+   }
+ 
++// STORE_RESIDUE_CALCULATED_ENERGIES
++//    store per-residue energies: each off-diagonal block-pair subtotal is
++//    split evenly between its two blocks, diagonal (intra-block) subtotals
++//    land wholly on their block, so residue rows sum back to the pairwise
++//    total. The output view is (1 x npose x len x 1).
++// captures:
++//    ctx.output (TView<Real, 4, D>)
++#define STORE_RESIDUE_CALCULATED_ENERGIES                                      \
++  TMOL_DEVICE_FUNC(                                                            \
++      TMOL_THREAD ElecScoringData<Real>& score_dat,                            \
++      TMOL_SHARED_REF(shared_mem_union) shared) {                              \
++    auto reduce_energies = ([&](int tid) {                                     \
++      (void)ctx; /* nvcc must not see the first capture of ctx inside */       \
++      /* a discarded constexpr-if branch below */                              \
++      Real const cta_total_elec =                                              \
++          DeviceDispatch<D>::template reduce_in_workgroup<nt>(                 \
++              score_dat.total_elec,                                            \
++              shared,                                                          \
++              tmol::portable::plus_t<Real>(),                                  \
++              lane);                                                           \
++      if (tid == 0) {                                                          \
++        int const p = score_dat.pose_ind;                                      \
++        int const b1 = score_dat.block_ind1;                                   \
++        int const b2 = score_dat.block_ind2;                                   \
++        if (b1 == b2) {                                                        \
++          if constexpr (D == tmol::Device::CPU) {                              \
++            ctx.output[0][p][b1][0] += cta_total_elec;                         \
++          } else {                                                             \
++            accumulate<D, Real>::add(ctx.output[0][p][b1][0], cta_total_elec); \
++          }                                                                    \
++        } else {                                                               \
++          Real const half_elec = Real(0.5) * cta_total_elec;                   \
++          if constexpr (D == tmol::Device::CPU) {                              \
++            ctx.output[0][p][b1][0] += half_elec;                              \
++            ctx.output[0][p][b2][0] += half_elec;                              \
++          } else {                                                             \
++            accumulate<D, Real>::add(ctx.output[0][p][b1][0], half_elec);      \
++            accumulate<D, Real>::add(ctx.output[0][p][b2][0], half_elec);      \
++          }                                                                    \
++        }                                                                      \
++      }                                                                        \
++    });                                                                        \
++    DeviceDispatch<D>::template for_each_in_workgroup<nt>(                     \
++        reduce_energies, lane);                                                \
++  }
++
+ #define STORE_CALCULATED_ROTAMER_ENERGIES                      \
+   TMOL_DEVICE_FUNC(                                            \
+       TMOL_THREAD ElecScoringData<Real>& score_dat,            \
+@@ -584,6 +630,146 @@ TMOL_HOST_DEVICE_FUNC void elec_eval_energies_by_block_2(
+       lane);
+ }
+ 
++// Energy-only per-residue-row variant: same traversal as
++// elec_eval_energies_by_block_2, but each block-pair subtotal is stored
++// as residue rows (diag full, off-diagonal halves) instead of pair cells.
++// Cloned rather than parameterized so the hot path keeps a compile-time
++// store target and no runtime branch; ctx.visit_scalars order is untouched
++// (Metal positional binding), matching the LJ/LK residue-row kernel.
++template <
++    template <tmol::Device> class DeviceDispatch,
++    tmol::Device D,
++    typename Real,
++    typename Int,
++    typename launch_t,
++    typename Ctx,
++    typename Shared>
++TMOL_HOST_DEVICE_FUNC void elec_eval_energies_by_residue(
++    TMOL_THREAD Ctx const& ctx,
++    TMOL_SHARED_REF(Shared) shared,
++    int cta,
++    WorkgroupLane<D> lane = {}) {
++  CTA_LAUNCH_T_PARAMS;
++  typedef ElecSharedMem<Real, TILE_SIZE, MAX_N_CONN, launch_t> shared_mem_union;
++  auto elec_atom_energy_and_derivs =
++      ([TMOL_CAPTURE_CTX] TMOL_DEVICE_FUNC(
++           int atom_tile_ind1,
++           int atom_tile_ind2,
++           int,
++           int,
++           TMOL_THREAD ElecScoringData<Real> const& score_dat,
++           int cp_separation) {
++        return elec_atom_energy(
++            atom_tile_ind1, atom_tile_ind2, score_dat, cp_separation);
++      });
++
++  auto score_inter_elec_atom_pair =
++      ([TMOL_CAPTURE_CTX] SCORE_INTER_ELEC_ATOM_PAIR);
++
++  auto score_intra_elec_atom_pair =
++      ([TMOL_CAPTURE_CTX] SCORE_INTRA_ELEC_ATOM_PAIR);
++
++  auto load_block_coords_and_params_into_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_BLOCK_COORDS_AND_PARAMS_INTO_SHARED);
++
++  auto load_block_into_shared = ([TMOL_CAPTURE_CTX] LOAD_BLOCK_INTO_SHARED);
++
++  int const max_important_bond_separation = 4;
++
++  int const pose_ind = cta / (ctx.max_n_upper_triangle_inds);
++  int const block_ind_pair = cta % (ctx.max_n_upper_triangle_inds);
++
++  auto upper_triangle_ind = common::upper_triangle_inds_from_linear_index(
++      block_ind_pair, ctx.max_n_blocks + 1);
++  int const block_ind1 = common::get<0>(upper_triangle_ind);
++  int const block_ind2 = common::get<1>(upper_triangle_ind) - 1;
++
++  if (!ctx.use_shared_compact_block_neighbors
++      && ctx.scratch_rot_neighbors[pose_ind][block_ind1][block_ind2] == 0) {
++    return;
++  }
++
++  int const rot_ind1 = ctx.rot_offset_for_block[pose_ind][block_ind1];
++  int const rot_ind2 = ctx.rot_offset_for_block[pose_ind][block_ind2];
++
++  if (rot_ind1 < 0 || rot_ind2 < 0) {
++    return;
++  }
++
++  int const block_type1 = ctx.block_type_ind_for_rot[rot_ind1];
++  int const block_type2 = ctx.block_type_ind_for_rot[rot_ind2];
++
++  if (block_type1 < 0 || block_type2 < 0) {
++    return;
++  }
++  int const n_atoms1 = ctx.block_type_n_atoms[block_type1];
++  int const n_atoms2 = ctx.block_type_n_atoms[block_type2];
++
++  auto load_tile_invariant_interres_data =
++      ([TMOL_CAPTURE_CTX] LOAD_TILE_INVARIANT_INTERRES_DATA);
++
++  auto load_interres1_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTERRES1_TILE_DATA_TO_SHARED);
++
++  auto load_interres2_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTERRES2_TILE_DATA_TO_SHARED);
++
++  auto load_interres_data_from_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTERRES_DATA_FROM_SHARED);
++
++  auto eval_interres_atom_pair_scores =
++      ([TMOL_CAPTURE_CTX] EVAL_INTERRES_ATOM_PAIR_SCORES);
++
++  auto store_calculated_energies =
++      ([TMOL_CAPTURE_CTX] STORE_RESIDUE_CALCULATED_ENERGIES);
++
++  auto load_tile_invariant_intrares_data =
++      ([TMOL_CAPTURE_CTX] LOAD_TILE_INVARIANT_INTRARES_DATA);
++
++  auto load_intrares1_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTRARES1_TILE_DATA_TO_SHARED);
++
++  auto load_intrares2_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTRARES2_TILE_DATA_TO_SHARED);
++
++  auto load_intrares_data_from_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTRARES_DATA_FROM_SHARED);
++
++  auto eval_intrares_atom_pair_scores =
++      ([TMOL_CAPTURE_CTX] EVAL_INTRARES_ATOM_PAIR_SCORES);
++
++  tmol::score::common::tile_evaluate_rot_pair<
++      DeviceDispatch,
++      D,
++      ElecScoringData<Real>,
++      ElecScoringData<Real>,
++      Real,
++      TILE_SIZE>(
++      shared,
++      pose_ind,
++      rot_ind1,
++      rot_ind2,
++      block_ind1,
++      block_ind2,
++      block_type1,
++      block_type2,
++      n_atoms1,
++      n_atoms2,
++      load_tile_invariant_interres_data,
++      load_interres1_tile_data_to_shared,
++      load_interres2_tile_data_to_shared,
++      load_interres_data_from_shared,
++      eval_interres_atom_pair_scores,
++      store_calculated_energies,
++      load_tile_invariant_intrares_data,
++      load_intrares1_tile_data_to_shared,
++      load_intrares2_tile_data_to_shared,
++      load_intrares_data_from_shared,
++      eval_intrares_atom_pair_scores,
++      store_calculated_energies,
++      lane);
++}
++
+ // Kernel body, extracted from a device lambda so that a backend whose entry
+ // points cannot be closures -- Metal's `kernel void` functions -- can call the
+ // same code CPU and CUDA run. State arrives through ElecCtx instead of an
+diff --git a/tmol/score/elec/potentials/elec_pose_score.hh b/tmol/score/elec/potentials/elec_pose_score.hh
+index e5c153efc18ee441138c61fda04228e790cc62c0..5e4ec8563163191f9e62b59e44fce04ffc71e443 100644
+--- a/tmol/score/elec/potentials/elec_pose_score.hh
++++ b/tmol/score/elec/potentials/elec_pose_score.hh
+@@ -86,7 +86,8 @@ struct ElecPoseScoreDispatch {
+       Real max_dis,
+       TView<Int, 1, D> shared_compact_block_neighbors,
+       bool output_block_pair_energies,
+-      bool compute_derivs) -> std::
++      bool compute_derivs,
++      bool output_block_residue_energies) -> std::
+       tuple<TPack<Real, 4, D>, TPack<Vec<Real, 3>, 2, D>, TPack<Int, 3, D> >;
+ 
+   static auto backward(
+diff --git a/tmol/score/elec/potentials/elec_pose_score.impl.hh b/tmol/score/elec/potentials/elec_pose_score.impl.hh
+index 4c9a6d2430caceb75d2ffd21d5a0840a28cbe501..bfb32db0a01a643e42dc1b280d760802d6d0f713 100644
+--- a/tmol/score/elec/potentials/elec_pose_score.impl.hh
++++ b/tmol/score/elec/potentials/elec_pose_score.impl.hh
+@@ -105,7 +105,8 @@ auto ElecPoseScoreDispatch<DeviceDispatch, D, Real, Int>::forward(
+     Real max_dis,
+     TView<Int, 1, D> shared_compact_block_neighbors,
+     bool output_block_pair_energies,
+-    bool compute_derivs) -> std::
++    bool compute_derivs,
++    bool output_block_residue_energies) -> std::
+     tuple<TPack<Real, 4, D>, TPack<Vec<Real, 3>, 2, D>, TPack<Int, 3, D> > {
+   using tmol::score::common::accumulate;
+   using Real3 = Vec<Real, 3>;
+@@ -148,7 +149,11 @@ auto ElecPoseScoreDispatch<DeviceDispatch, D, Real, Int>::forward(
+   assert(block_type_intra_repr_path_distance.size(1) == max_n_block_atoms);
+   assert(block_type_intra_repr_path_distance.size(2) == max_n_block_atoms);
+   // Block-pair autograd recomputes coordinate derivatives in backward.
+-  bool const accumulate_derivs = compute_derivs && !output_block_pair_energies;
++  // The residue-row mode has the same shape of computation, so it also
++  // defers derivative accumulation to the backward dispatch.
++  bool const accumulate_derivs =
++      compute_derivs && !output_block_pair_energies &&
++      !output_block_residue_energies;
+   auto dV_dcoords_t = accumulate_derivs
+                           ? TPack<Vec<Real, 3>, 2, D>::zeros({1, n_atoms})
+                           : TPack<Vec<Real, 3>, 2, D>::empty({1, 0});
+@@ -207,12 +212,17 @@ auto ElecPoseScoreDispatch<DeviceDispatch, D, Real, Int>::forward(
+   // The CPU path keeps its double accumulator and the CUDA path its atomics;
+   // neither changes.
+   bool const mps_cell_reduction =
+-      D == tmol::Device::MPS && !output_block_pair_energies;
++      D == tmol::Device::MPS && !output_block_pair_energies &&
++      !output_block_residue_energies;
+   TPack<Real, 4, D> output_t;
+   TPack<Real, 4, D> cells_t;
+   if (output_block_pair_energies) {
+     output_t =
+         TPack<Real, 4, D>::zeros({1, n_poses, max_n_blocks, max_n_blocks});
++  } else if (output_block_residue_energies) {
++    // One row per block; each off-diagonal pair subtotal is split evenly
++    // between the two blocks, diagonal subtotals land on their block.
++    output_t = TPack<Real, 4, D>::zeros({1, n_poses, max_n_blocks, 1});
+   } else {
+     output_t = TPack<Real, 4, D>::zeros({1, n_poses, 1, 1});
+     if (mps_cell_reduction) {
+@@ -275,6 +285,13 @@ auto ElecPoseScoreDispatch<DeviceDispatch, D, Real, Int>::forward(
+     elec_eval_energies_by_block_2<DeviceDispatch, D, Real, Int, launch_t>(
+         ctx, shared, cta);
+   });
++  auto eval_energies_by_residue = ([=] TMOL_DEVICE_FUNC(int cta) {
++    typedef ElecSharedMem<Real, TILE_SIZE, MAX_N_CONN, launch_t>
++        shared_mem_union;
++    SHARED_MEMORY shared_mem_union shared;
++    elec_eval_energies_by_residue<DeviceDispatch, D, Real, Int, launch_t>(
++        ctx, shared, cta);
++  });
+   auto eval_energies = ([=] TMOL_DEVICE_FUNC(int cta) {
+     typedef ElecSharedMem<Real, TILE_SIZE, MAX_N_CONN, launch_t>
+         shared_mem_union;
+@@ -285,7 +302,8 @@ auto ElecPoseScoreDispatch<DeviceDispatch, D, Real, Int>::forward(
+   // Score neighboring block pairs. Sparse large CUDA poses use a
+   // device-resident compact list to avoid launching dead scoring CTAs.
+ #ifdef __NVCC__
+-  if (!output_block_pair_energies && use_shared_compact_block_neighbors) {
++  if (!output_block_pair_energies && !output_block_residue_energies
++      && use_shared_compact_block_neighbors) {
+     if (compute_derivs) {
+       score::common::sphere_overlap::
+           launch_precomputed_block_neighbors<DeviceDispatch, D, launch_t, Int>(
+@@ -304,7 +322,7 @@ auto ElecPoseScoreDispatch<DeviceDispatch, D, Real, Int>::forward(
+               eval_energies_by_block);
+     }
+   } else if (
+-      !output_block_pair_energies
++      !output_block_pair_energies && !output_block_residue_energies
+       && score::common::sphere_overlap::should_compact_block_neighbors(
+           n_poses, max_n_blocks, compute_derivs)) {
+     if (compute_derivs) {
+@@ -319,6 +337,12 @@ auto ElecPoseScoreDispatch<DeviceDispatch, D, Real, Int>::forward(
+   } else
+ #endif
+       if (D == tmol::Device::MPS) {
++    // Residue-row output has no Metal entry point yet; fail loudly rather
++    // than silently scoring the wrong shape.
++    if (output_block_residue_energies) {
++      throw std::runtime_error(
++          "electrostatics per-residue output is not supported on Metal yet");
++    }
+     // Metal cannot launch a device lambda -- there is nowhere for a closure
+     // to live, and entry points are compiled by a separate toolchain -- so
+     // the same kernel body is reached through a named entry rather than
+@@ -351,7 +375,8 @@ auto ElecPoseScoreDispatch<DeviceDispatch, D, Real, Int>::forward(
+           mgr, cells_t.view, output_t.view);
+     }
+   } else {
+-    if (!output_block_pair_energies && use_shared_compact_block_neighbors) {
++    if (!output_block_pair_energies && !output_block_residue_energies
++        && use_shared_compact_block_neighbors) {
+       if (compute_derivs) {
+         score::common::sphere_overlap::launch_precomputed_block_neighbors<
+             DeviceDispatch,
+@@ -375,6 +400,12 @@ auto ElecPoseScoreDispatch<DeviceDispatch, D, Real, Int>::forward(
+             max_n_blocks,
+             eval_energies_by_block);
+       }
++    } else if (output_block_residue_energies) {
++      // Per-residue rows: same traversal as block-pair mode, but each CTA
++      // adds its subtotal (halved for off-diagonal pairs) to the two block
++      // rows instead of writing a pair cell.
++      DeviceDispatch<D>::template foreach_pose_workgroup<launch_t>(
++          mgr, n_poses, max_n_upper_triangle_inds, eval_energies_by_residue);
+     } else if (output_block_pair_energies || !compute_derivs) {
+       DeviceDispatch<D>::template foreach_pose_workgroup<launch_t>(
+           mgr, n_poses, max_n_upper_triangle_inds, eval_energies_by_block);
+diff --git a/tmol/score/hbond/_hbond_energy_term.py b/tmol/score/hbond/_hbond_energy_term.py
+index f6c3f74830fb5a6667f1381ca376b39522ff1b9f..05db7437b5e26da94102ae34ea1b15a3815798ce 100644
+--- a/tmol/score/hbond/_hbond_energy_term.py
++++ b/tmol/score/hbond/_hbond_energy_term.py
+@@ -90,6 +90,23 @@ class HBondEnergyTerm(AtomTypeDependentTerm, HBondDependentTerm):
+             getattr(pose_stack, "_hbond_allow_split_pairs", False),
+         )
+ 
++    def pose_score_hbond_residue(self, *args):
++        from tmol.score.hbond.potentials._compiled import _hbond_pose_scores
++
++        # TermResidueScoringModule appends (neighbors, True) after the
++        # static tail, so the wrapper tail is one argument longer than
++        # the whole-pose/block-pair wrappers.
++        common_args = args[:-5]
++        pose_stack, hbond_params, block_pair_scoring, shared_block_neighbors, residue_flag = args[-5:]
++        return _hbond_pose_scores(
++            *self._hbond_score_args(
++                common_args, pose_stack, hbond_params, block_pair_scoring
++            ),
++            shared_block_neighbors,
++            getattr(pose_stack, "_hbond_allow_split_pairs", False),
++            residue_flag,
++        )
++
+     def _hbond_score_args(
+         self, common_args, pose_stack, hbond_params, block_pair_scoring
+     ):
+@@ -245,6 +262,28 @@ class HBondEnergyTerm(AtomTypeDependentTerm, HBondDependentTerm):
+     def get_pose_score_term_function(self):
+         return self.pose_score_hbond
+ 
++    def render_residue_scoring_module(self, pose_stack: PoseStack):
++        from tmol.score.common._scoring_module import (
++            TermResidueScoringModule,
++            ZeroTermPoseScoringModule,
++        )
++
++        if self.pose_score_term_is_invariant_zero(pose_stack):
++            return ZeroTermPoseScoringModule(
++                self.class_name(),
++                len(self.score_types()),
++                pose_stack.n_poses,
++                pose_stack.device,
++                residue_rows=True,
++                max_n_blocks=pose_stack.max_n_blocks,
++            )
++        return TermResidueScoringModule(
++            self.class_name(),
++            pose_stack,
++            self.get_score_term_attributes(pose_stack),
++            self.pose_score_hbond_residue,
++        )
++
+     def get_rotamer_score_term_function(self):
+         return self.rotamer_score_hbond
+ 
+diff --git a/tmol/score/hbond/potentials/compiled.ops.cpp b/tmol/score/hbond/potentials/compiled.ops.cpp
+index 9916f0a7e3f5710b56ea81ad9e248924b1f8f5aa..911b2539d3b65ba648db3dbea84ff275b836039c 100644
+--- a/tmol/score/hbond/potentials/compiled.ops.cpp
++++ b/tmol/score/hbond/potentials/compiled.ops.cpp
+@@ -84,7 +84,8 @@ class HBondPoseScoresOp : public tmol::native::autograd::Function<
+ 
+       bool output_block_pair_energies,
+       Tensor shared_compact_block_neighbors,
+-      bool allow_split_pairs
++      bool allow_split_pairs,
++      bool output_block_residue_energies
+ 
+   ) {
+     tmol::native::Tensor score;
+@@ -153,7 +154,8 @@ class HBondPoseScoresOp : public tmol::native::autograd::Function<
+                   TCAST(shared_compact_block_neighbors),
+                   output_block_pair_energies,
+                   rot_coords.requires_grad(),
+-                  allow_split_pairs);
++                  allow_split_pairs,
++                  output_block_residue_energies);
+ 
+           score = std::get<0>(result).tensor;
+           dscore_dcoords = std::get<1>(result).tensor;
+@@ -162,8 +164,10 @@ class HBondPoseScoresOp : public tmol::native::autograd::Function<
+                                 : std::get<2>(result).tensor;
+         }));
+ 
+-    if (output_block_pair_energies) {
+-      // save inputs for deriv call in backwards
++    if (output_block_pair_energies || output_block_residue_energies) {
++      // save inputs for deriv call in backwards (the residue-row mode
++      // reuses the same recomputation: its cotangents are folded into
++      // pair cotangents before the backward dispatch)
+       auto max_n_rots_per_pose_tp =
+           TPack<Int, 1, tmol::Device::CPU>::full(1, max_n_rots_per_pose);
+       ctx->save_for_backward(
+@@ -211,13 +215,17 @@ class HBondPoseScoresOp : public tmol::native::autograd::Function<
+            pair_polynomials,
+            global_params,
+ 
+-           // derived atom pre-pass outputs
+-           derived_coords,
+-           derived_atom_inds,
++            // derived atom pre-pass outputs
++            derived_coords,
++            derived_atom_inds,
+ 
+-           block_neighbors
++            block_neighbors
+ 
+-          });
++           });
++      if (output_block_residue_energies) {
++        // (1, npose, len, 1) -> (1, npose, len)
++        score = score.reshape({score.size(0), score.size(1), score.size(2)});
++      }
+     } else {
+       score = score.reshape(
+           {score.size(0), score.size(1)});  // remove final 2 "dummy" dims
+@@ -231,7 +239,7 @@ class HBondPoseScoresOp : public tmol::native::autograd::Function<
+   }
+ 
+   static tensor_list backward(AutogradContext* ctx, tensor_list grad_outputs) {
+-    tensor_list gradients(39);
++    tensor_list gradients(40);
+     if (!grad_outputs[0].defined()) {
+       return gradients;
+     }
+@@ -304,6 +312,17 @@ class HBondPoseScoresOp : public tmol::native::autograd::Function<
+       using Int = int32_t;
+ 
+       auto dTdV = grad_outputs[0];
++      if (dTdV.dim() == 3) {
++        // Residue-row cotangents [1, poses, len]: fold them into the
++        // equivalent block-pair cotangents. Row b receives the whole
++        // diagonal subtotal and half of every off-diagonal subtotal it
++        // participates in, so the cotangent of stored cell (b1, b2) is
++        // (W[b1] + W[b2]) / 2. The backward kernel only reads stored
++        // canonical cells, so the mirrored cells of the symmetric
++        // formula are never consulted.
++        auto w = dTdV.unsqueeze(-1);
++        dTdV = (w + w.transpose(-1, -2)) * 0.5;
++      }
+ 
+       // _MPS: both backward kernels have Metal entry points.
+       TMOL_DISPATCH_FLOATING_DEVICE_MPS(
+@@ -775,7 +794,8 @@ std::vector<Tensor> hbond_pose_scores_op(
+ 
+     bool output_block_pair_energies,
+     Tensor shared_compact_block_neighbors,
+-    bool allow_split_pairs = false) {
++    bool allow_split_pairs = false,
++    bool output_block_residue_energies = false) {
+   return HBondPoseScoresOp<DispatchMethod>::apply(
+       // common params
+       rot_coords,
+@@ -827,7 +847,8 @@ std::vector<Tensor> hbond_pose_scores_op(
+ 
+       output_block_pair_energies,
+       shared_compact_block_neighbors,
+-      allow_split_pairs);
++      allow_split_pairs,
++      output_block_residue_energies);
+ }
+ 
+ template <template <tmol::Device> class DispatchMethod>
+@@ -1188,7 +1209,8 @@ TMOL_LIBRARY(tmol_hbond, m) {
+       "Tensor _17, Tensor _18, Tensor _19, Tensor _20, Tensor _21, Tensor _22, "
+       "Tensor _23, Tensor _24, Tensor _25, Tensor _26, Tensor _27, Tensor _28, "
+       "Tensor _29, Tensor _30, Tensor _31, Tensor _32, Tensor _33, Tensor _34, "
+-      "Tensor _35, bool _36, Tensor _37, bool allow_split_pairs=False) -> "
++      "Tensor _35, bool _36, Tensor _37, bool allow_split_pairs=False, "
++      "bool output_block_residue_energies=False) -> "
+       "Tensor[] _0",
+       TMOL_FN(&hbond_pose_scores_op<common::DeviceOperations>));
+   m.def(
+diff --git a/tmol/score/hbond/potentials/hbond_kernels.hh b/tmol/score/hbond/potentials/hbond_kernels.hh
+index 020b9872248994db5831690c39765358da1771c7..504aa65895fa529a98043b30041b815fa240ab19 100644
+--- a/tmol/score/hbond/potentials/hbond_kernels.hh
++++ b/tmol/score/hbond/potentials/hbond_kernels.hh
+@@ -614,6 +614,189 @@ TMOL_HOST_DEVICE_FUNC void hbond_pose_eval_energies(
+       lane);
+ }
+ 
++// STORE_RESIDUE_CALCULATED_ENERGIES
++//    store per-residue energies: the pair subtotal is attributed to the
++//    canonical (min, max) block pair; diagonal (intra-block) subtotals land
++//    wholly on their block, off-diagonal subtotals are split evenly between
++//    the two blocks, so residue rows sum back to the pairwise total. The
++//    output view is (1 x npose x len x 1).
++// captures:
++//    ctx.output (TView<Real, 4, Dev>)
++#define STORE_RESIDUE_CALCULATED_ENERGIES                                      \
++  TMOL_DEVICE_FUNC(                                                            \
++      TMOL_THREAD HBondScoringData<Real>& score_dat,                           \
++      TMOL_SHARED_REF(shared_mem_union) shared) {                              \
++    auto reduce_energies = ([&](int tid) {                                     \
++      (void)ctx; /* nvcc must not see the first capture of ctx inside */       \
++      /* a discarded constexpr-if branch below */                              \
++      Real const cta_total_hbond =                                             \
++          DeviceDispatch<Dev>::template reduce_in_workgroup<nt>(               \
++              score_dat.pair_data.total_hbond,                                 \
++              shared,                                                          \
++              tmol::portable::plus_t<Real>(),                                  \
++              lane);                                                           \
++      if (tid == 0) {                                                          \
++        int const p = score_dat.pair_data.pose_ind;                            \
++        int const a_ind = score_dat.r1.block_ind;                              \
++        int const b_ind = score_dat.r2.block_ind;                              \
++        int const b1 = min(a_ind, b_ind);                                      \
++        int const b2 = max(a_ind, b_ind);                                      \
++        if (b1 == b2) {                                                        \
++          if constexpr (Dev == tmol::Device::CPU) {                            \
++            ctx.output[0][p][b1][0] += cta_total_hbond;                        \
++          } else {                                                             \
++            accumulate<Dev, Real>::add(                                        \
++                ctx.output[0][p][b1][0], cta_total_hbond);                     \
++          }                                                                    \
++        } else {                                                               \
++          Real const half_hbond = Real(0.5) * cta_total_hbond;                 \
++          if constexpr (Dev == tmol::Device::CPU) {                            \
++            ctx.output[0][p][b1][0] += half_hbond;                             \
++            ctx.output[0][p][b2][0] += half_hbond;                             \
++          } else {                                                             \
++            accumulate<Dev, Real>::add(ctx.output[0][p][b1][0], half_hbond);   \
++            accumulate<Dev, Real>::add(ctx.output[0][p][b2][0], half_hbond);   \
++          }                                                                    \
++        }                                                                      \
++      }                                                                        \
++    });                                                                        \
++    DeviceDispatch<Dev>::template for_each_in_workgroup<nt>(                   \
++        reduce_energies, lane);                                                \
++  }
++
++// Energy-only per-residue-row variant: same traversal as
++// hbond_pose_eval_energies, but each block-pair subtotal is stored as
++// residue rows (canonical pair split evenly) instead of a pair cell.
++// Cloned rather than parameterized so the hot path keeps a compile-time
++// store target and no runtime branch; the ctx field set is untouched
++// (Metal positional binding), matching the LJ/LK and elec residue kernels.
++template <
++    template <tmol::Device> class DeviceDispatch,
++    tmol::Device Dev,
++    typename Real,
++    typename Int,
++    typename launch_t,
++    tmol::score::common::TilePairMode PairMode,
++    typename Ctx,
++    typename Shared>
++TMOL_HOST_DEVICE_FUNC void hbond_pose_eval_energies_by_residue(
++    TMOL_THREAD Ctx const& ctx,
++    TMOL_SHARED_REF(Shared) shared,
++    int cta,
++    WorkgroupLane<Dev> lane = {}) {
++  CTA_LAUNCH_T_PARAMS;
++  typedef HBondSharedMem<Real, TILE_SIZE, MAX_N_CONN, launch_t>
++      shared_mem_union;
++
++  // The row kernel never differentiates; satisfy the HBOND_ATOM_ENERGY
++  // macro's derivative branch and let the compiler dead-code it away.
++  constexpr bool accumulate_derivs = false;
++
++  auto hbond_atom_energy = ([TMOL_CAPTURE_CTX] HBOND_ATOM_ENERGY);
++
++  auto score_inter_hbond_atom_pair =
++      ([TMOL_CAPTURE_CTX] SCORE_INTER_HBOND_ATOM_PAIR);
++
++  auto score_intra_hbond_atom_pair =
++      ([TMOL_CAPTURE_CTX] SCORE_INTRA_HBOND_ATOM_PAIR);
++
++  int const max_important_bond_separation = 4;
++
++  int const pose_ind = cta / ctx.max_n_upper_triangle_inds;
++  int const block_ind_pair = cta % ctx.max_n_upper_triangle_inds;
++
++  auto upper_triangle_ind = common::upper_triangle_inds_from_linear_index(
++      block_ind_pair, ctx.max_n_blocks + 1);
++
++  int const block_ind1 = common::get<0>(upper_triangle_ind);
++  int const block_ind2 = common::get<1>(upper_triangle_ind) - 1;
++
++  // We still kill CTAs targetting non-neighboring block pairs, though, and
++  // that can be a lot. dispatch_indices is the block-neighbor table for this
++  // kernel family.
++  if (!ctx.use_shared_compact_block_neighbors
++      && ctx.dispatch_indices[pose_ind][block_ind1][block_ind2] == 0) {
++    return;
++  }
++  int const rot_ind1 = ctx.rot_offset_for_block[pose_ind][block_ind1];
++  int const rot_ind2 = ctx.rot_offset_for_block[pose_ind][block_ind2];
++
++  int const block_type1 = ctx.block_type_ind_for_rot[rot_ind1];
++  int const block_type2 = ctx.block_type_ind_for_rot[rot_ind2];
++
++  if (block_type1 < 0 || block_type2 < 0) {
++    return;
++  }
++
++  int const n_atoms1 = ctx.block_type_n_atoms[block_type1];
++  int const n_atoms2 = ctx.block_type_n_atoms[block_type2];
++
++  auto load_tile_invariant_interres_data =
++      ([TMOL_CAPTURE_CTX] LOAD_TILE_INVARIANT_INTERRES_DATA);
++
++  auto load_interres1_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTERRES1_TILE_DATA_TO_SHARED);
++
++  auto load_interres2_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTERRES2_TILE_DATA_TO_SHARED);
++
++  auto load_interres_data_from_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTERRES_DATA_FROM_SHARED);
++
++  auto eval_interres_atom_pair_scores =
++      ([TMOL_CAPTURE_CTX] EVAL_INTERRES_ATOM_PAIR_SCORES);
++
++  auto store_calculated_energies =
++      ([TMOL_CAPTURE_CTX] STORE_RESIDUE_CALCULATED_ENERGIES);
++
++  auto load_tile_invariant_intrares_data =
++      ([TMOL_CAPTURE_CTX] LOAD_TILE_INVARIANT_INTRARES_DATA);
++
++  auto load_intrares1_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTRARES1_TILE_DATA_TO_SHARED);
++
++  auto load_intrares2_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTRARES2_TILE_DATA_TO_SHARED);
++
++  auto load_intrares_data_from_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTRARES_DATA_FROM_SHARED);
++
++  auto eval_intrares_atom_pair_scores =
++      ([TMOL_CAPTURE_CTX] EVAL_INTRARES_ATOM_PAIR_SCORES);
++
++  tmol::score::common::tile_evaluate_rot_pair<
++      DeviceDispatch,
++      Dev,
++      HBondScoringData<Real>,
++      HBondScoringData<Real>,
++      Real,
++      TILE_SIZE,
++      PairMode>(
++      shared,
++      pose_ind,
++      rot_ind1,
++      rot_ind2,
++      block_ind1,
++      block_ind2,
++      block_type1,
++      block_type2,
++      n_atoms1,
++      n_atoms2,
++      load_tile_invariant_interres_data,
++      load_interres1_tile_data_to_shared,
++      load_interres2_tile_data_to_shared,
++      load_interres_data_from_shared,
++      eval_interres_atom_pair_scores,
++      store_calculated_energies,
++      load_tile_invariant_intrares_data,
++      load_intrares1_tile_data_to_shared,
++      load_intrares2_tile_data_to_shared,
++      load_intrares_data_from_shared,
++      eval_intrares_atom_pair_scores,
++      store_calculated_energies,
++      lane);
++}
++
+ // Whole-pose derivatives, extracted from a device lambda for the same reason
+ // as the forward pass above.
+ //
+diff --git a/tmol/score/hbond/potentials/hbond_pose_score.hh b/tmol/score/hbond/potentials/hbond_pose_score.hh
+index daf3608406cfee5cbd4881538ceca3689cf1cc16..696aab4b4da3a81c9ad08f6745f58593400e3ce3 100644
+--- a/tmol/score/hbond/potentials/hbond_pose_score.hh
++++ b/tmol/score/hbond/potentials/hbond_pose_score.hh
+@@ -101,7 +101,8 @@ struct HBondPoseScoreDispatch {
+       TView<Int, 1, Dev> shared_compact_block_neighbors,
+       bool output_block_pair_energies,
+       bool compute_derivs,
+-      bool allow_split_pairs = false)
++      bool allow_split_pairs = false,
++      bool output_block_residue_energies = false)
+       -> std::tuple<
+           TPack<Real, 4, Dev>,
+           TPack<Vec<Real, 3>, 2, Dev>,
+diff --git a/tmol/score/hbond/potentials/hbond_pose_score.impl.hh b/tmol/score/hbond/potentials/hbond_pose_score.impl.hh
+index 8aeb8a8023487b8cac485064b968ae08b07f3f3b..eaf1014754de8693ada40d2701ccda4c1ab07ce1 100644
+--- a/tmol/score/hbond/potentials/hbond_pose_score.impl.hh
++++ b/tmol/score/hbond/potentials/hbond_pose_score.impl.hh
+@@ -124,7 +124,8 @@ auto HBondPoseScoreDispatch<DeviceDispatch, Dev, Real, Int>::forward(
+     TView<Int, 1, Dev> shared_compact_block_neighbors,
+     bool output_block_pair_energies,
+     bool compute_derivs,
+-    bool allow_split_pairs
++    bool allow_split_pairs,
++    bool output_block_residue_energies
+ 
+     )
+     -> std::tuple<
+@@ -215,7 +216,11 @@ auto HBondPoseScoreDispatch<DeviceDispatch, Dev, Real, Int>::forward(
+   assert(max_n_interblock_bonds <= MAX_N_CONN);
+ 
+   // Block-pair autograd recomputes coordinate derivatives in backward.
+-  bool const accumulate_derivs = compute_derivs && !output_block_pair_energies;
++  // The residue-row mode has the same shape of computation, so it also
++  // defers derivative accumulation to the backward dispatch.
++  bool const accumulate_derivs =
++      compute_derivs && !output_block_pair_energies &&
++      !output_block_residue_energies;
+   auto dV_dcoords_t = accumulate_derivs
+                           ? TPack<Vec<Real, 3>, 2, Dev>::zeros({1, n_atoms})
+                           : TPack<Vec<Real, 3>, 2, Dev>::empty({1, 0});
+@@ -273,12 +278,17 @@ auto HBondPoseScoreDispatch<DeviceDispatch, Dev, Real, Int>::forward(
+   // The CPU and CUDA paths are unchanged. See elec_pose_score.impl.hh, which
+   // solved this first.
+   bool const mps_cell_reduction =
+-      Dev == tmol::Device::MPS && !output_block_pair_energies;
++      Dev == tmol::Device::MPS && !output_block_pair_energies &&
++      !output_block_residue_energies;
+   TPack<Real, 4, Dev> output_t;
+   TPack<Real, 4, Dev> cells_t;
+   if (output_block_pair_energies) {
+     output_t =
+         TPack<Real, 4, Dev>::zeros({1, n_poses, max_n_blocks, max_n_blocks});
++  } else if (output_block_residue_energies) {
++    // One row per block; the canonical (min, max) pair subtotal is split
++    // evenly between the two blocks, diagonal subtotals land on their block.
++    output_t = TPack<Real, 4, Dev>::zeros({1, n_poses, max_n_blocks, 1});
+   } else {
+     output_t = TPack<Real, 4, Dev>::zeros({1, n_poses, 1, 1});
+     if (mps_cell_reduction) {
+@@ -375,6 +385,33 @@ auto HBondPoseScoreDispatch<DeviceDispatch, Dev, Real, Int>::forward(
+   });
+ #endif
+ 
++  auto eval_energies_by_residue = ([=] TMOL_DEVICE_FUNC(int cta) {
++    typedef HBondSharedMem<Real, TILE_SIZE, MAX_N_CONN, launch_t>
++        shared_mem_union;
++    SHARED_MEMORY shared_mem_union shared;
++    hbond_pose_eval_energies_by_residue<
++        DeviceDispatch,
++        Dev,
++        Real,
++        Int,
++        launch_t,
++        PairMode::InterAndIntra>(ctx, shared, cta);
++  });
++
++  if (output_block_residue_energies
++      && Dev == tmol::Device::MPS) {
++    // Residue-row output has no Metal entry point yet; fail loudly rather
++    // than silently scoring the wrong shape.
++    throw std::runtime_error(
++        "hydrogen-bond per-residue output is not supported on Metal yet");
++  }
++  if (output_block_residue_energies) {
++    // Per-residue rows: same traversal as block-pair mode, but each CTA
++    // adds its canonical subtotal (halved for off-diagonal pairs) to the
++    // two block rows instead of writing a pair cell.
++    DeviceDispatch<Dev>::template foreach_pose_workgroup<launch_t>(
++        mgr, n_poses, max_n_upper_triangle_inds, eval_energies_by_residue);
++  } else {
+ #ifdef __NVCC__
+   auto launch_energies = [&](auto eval_energies) {
+ #endif
+@@ -474,6 +511,7 @@ auto HBondPoseScoreDispatch<DeviceDispatch, Dev, Real, Int>::forward(
+     launch_energies(eval);
+   }
+ #endif
++  }
+ 
+   // DeviceDispatch<Dev>::synchronize_device();
+   return {output_t, dV_dcoords_t, scratch_rot_neighbors_t};
+diff --git a/tmol/score/ljlk/_ljlk_energy_term.py b/tmol/score/ljlk/_ljlk_energy_term.py
+index c74d59081fedb9934ccee69430df4e717009175c..36ad760c2373ee628b11805319b9ee30c3322a26 100644
+--- a/tmol/score/ljlk/_ljlk_energy_term.py
++++ b/tmol/score/ljlk/_ljlk_energy_term.py
+@@ -183,6 +183,80 @@ class LJLKEnergyTerm(AtomTypeDependentTerm, BondDependentTerm):
+ 
+         return _ljlk_pose_scores
+ 
++    def render_whole_pose_scoring_module(self, pose_stack: PoseStack):
++        from tmol.score.common._scoring_module import (
++            TermWholePoseScoringModule,
++            ZeroTermPoseScoringModule,
++        )
++
++        if self.pose_score_term_is_invariant_zero(pose_stack):
++            return ZeroTermPoseScoringModule(
++                self.class_name(),
++                len(self.score_types()),
++                pose_stack.n_poses,
++                pose_stack.device,
++            )
++        return TermWholePoseScoringModule(
++            self.class_name(),
++            pose_stack,
++            self.get_score_term_attributes(pose_stack),
++            self.get_pose_score_term_function(),
++            self.get_block_neighbor_cutoff(),
++            score_only_in_no_grad=self.score_only_in_no_grad,
++            extra_tail_args=(False,),
++        )
++
++    def render_block_pair_scoring_module(
++        self, pose_stack: PoseStack, *, interaction_only: bool = False
++    ):
++        from tmol.score.common._scoring_module import (
++            TermBlockPairScoringModule,
++            ZeroTermPoseScoringModule,
++        )
++
++        if self.pose_score_term_is_invariant_zero(pose_stack) or (
++            interaction_only
++            and self.block_pair_score_term_is_invariant_zero_off_diagonal(pose_stack)
++        ):
++            return ZeroTermPoseScoringModule(
++                self.class_name(),
++                len(self.score_types()),
++                pose_stack.n_poses,
++                pose_stack.device,
++                pose_stack.max_n_blocks,
++            )
++        return TermBlockPairScoringModule(
++            self.class_name(),
++            pose_stack,
++            self.get_score_term_attributes(pose_stack),
++            self.get_pose_score_term_function(),
++            self.get_block_neighbor_cutoff(),
++            extra_tail_args=(False,),
++        )
++
++    def render_residue_scoring_module(self, pose_stack: PoseStack):
++        from tmol.score.common._scoring_module import (
++            TermResidueScoringModule,
++            ZeroTermPoseScoringModule,
++        )
++
++        if self.pose_score_term_is_invariant_zero(pose_stack):
++            return ZeroTermPoseScoringModule(
++                self.class_name(),
++                len(self.score_types()),
++                pose_stack.n_poses,
++                pose_stack.device,
++                residue_rows=True,
++                max_n_blocks=pose_stack.max_n_blocks,
++            )
++        f = self.get_pose_score_term_function()
++        return TermResidueScoringModule(
++            self.class_name(),
++            pose_stack,
++            self.get_score_term_attributes(pose_stack),
++            f,
++        )
++
+     def get_rotamer_score_term_function(self):
+         from tmol.score.ljlk.potentials._compiled import _ljlk_rotamer_scores
+ 
+diff --git a/tmol/score/ljlk/potentials/compiled.ops.cpp b/tmol/score/ljlk/potentials/compiled.ops.cpp
+index 54e3d58025c56eec5f35fbb44e405d6f88714f95..6120e3b815a630ca7b8caf12fea2869dee6f2a14 100644
+--- a/tmol/score/ljlk/potentials/compiled.ops.cpp
++++ b/tmol/score/ljlk/potentials/compiled.ops.cpp
+@@ -67,7 +67,8 @@ class LJLKPoseScoreOp
+       Tensor global_params,
+       double max_dis,  // host scalar; needed by detect-neighbors call
+       bool output_block_pair_energies,
+-      Tensor shared_compact_block_neighbors) {
++      Tensor shared_compact_block_neighbors,
++      bool output_block_residue_energies) {
+     tmol::native::Tensor score, dscore_dcoords, block_neighbors;
+ 
+     using Int = int32_t;
+@@ -117,6 +118,7 @@ class LJLKPoseScoreOp
+                   (Real)max_dis,
+                   TCAST(shared_compact_block_neighbors),
+                   output_block_pair_energies,
++                  output_block_residue_energies,
+                   rot_coords.requires_grad());
+ 
+           score = std::get<0>(result).tensor;
+@@ -126,8 +128,10 @@ class LJLKPoseScoreOp
+                                 : std::get<2>(result).tensor;
+         }));
+ 
+-    if (output_block_pair_energies) {
+-      // save inputs for deriv call in backwards
++    if (output_block_pair_energies || output_block_residue_energies) {
++      // save inputs for deriv call in backwards (the residue-row mode
++      // reuses the same recomputation: its cotangents are folded into
++      // pair cotangents before the backward dispatch)
+       auto max_n_rots_per_pose_tp =
+           TPack<Int, 1, tmol::Device::CPU>::full(1, max_n_rots_per_pose);
+       ctx->save_for_backward(
+@@ -160,6 +164,10 @@ class LJLKPoseScoreOp
+            type_params,
+            global_params,
+            block_neighbors});
++      if (output_block_residue_energies) {
++        // (nterms, npose, len, 1) -> (nterms, npose, len)
++        score = score.reshape({score.size(0), score.size(1), score.size(2)});
++      }
+     } else {
+       score = score.reshape(
+           {score.size(0), score.size(1)});  // remove final 2 "dummy" dims
+@@ -172,7 +180,7 @@ class LJLKPoseScoreOp
+   }
+ 
+   static tensor_list backward(AutogradContext* ctx, tensor_list grad_outputs) {
+-    tensor_list gradients(28);
++    tensor_list gradients(29);
+     if (!grad_outputs[0].defined()) {
+       return gradients;
+     }
+@@ -226,6 +234,17 @@ class LJLKPoseScoreOp
+       using Int = int32_t;
+ 
+       auto dTdV = grad_outputs[0];
++      if (dTdV.dim() == 3) {
++        // Residue-row cotangents [terms, poses, len]: fold them into the
++        // equivalent block-pair cotangents. Row b receives the whole
++        // diagonal subtotal and half of every off-diagonal subtotal it
++        // participates in, so the cotangent of stored cell (b1, b2) is
++        // (W[b1] + W[b2]) / 2. The backward kernel only reads stored
++        // upper-triangle cells, so the mirrored cells of the symmetric
++        // formula are never consulted.
++        auto w = dTdV.unsqueeze(-1);
++        dTdV = (w + w.transpose(-1, -2)) * 0.5;
++      }
+ 
+       TMOL_DISPATCH_FLOATING_DEVICE(
+           rot_coords.options(), "ljlk_pose_score_backward", ([&] {
+@@ -769,7 +788,8 @@ std::vector<Tensor> ljlk_pose_scores_op(
+     Tensor global_params,
+     double max_dis,
+     bool output_block_pair_energies,
+-    Tensor shared_compact_block_neighbors) {
++    Tensor shared_compact_block_neighbors,
++    bool output_block_residue_energies) {
+   return LJLKPoseScoreOp<DispatchMethod>::apply(
+       // common params
+       rot_coords,
+@@ -802,7 +822,8 @@ std::vector<Tensor> ljlk_pose_scores_op(
+       global_params,
+       max_dis,
+       output_block_pair_energies,
+-      shared_compact_block_neighbors);
++      shared_compact_block_neighbors,
++      output_block_residue_energies);
+ }
+ 
+ template <template <tmol::Device> class DispatchMethod>
+diff --git a/tmol/score/ljlk/potentials/ljlk_kernels.hh b/tmol/score/ljlk/potentials/ljlk_kernels.hh
+index 1c1ac6c018d72e41d8d09dbbdc9c57f35cb07d5b..91896390525ebf0cc4a37ec5c4373376bc6e052f 100644
+--- a/tmol/score/ljlk/potentials/ljlk_kernels.hh
++++ b/tmol/score/ljlk/potentials/ljlk_kernels.hh
+@@ -415,6 +415,83 @@ union LJLKSharedMem {
+         reduce_energies, lane);                                \
+   }
+ 
++// STORE_RESIDUE_CALCULATED_ENERGIES
++//    store per-residue energies: each off-diagonal block-pair subtotal is
++//    split evenly between its two blocks, diagonal (intra-block) subtotals
++//    land wholly on their block, so residue rows sum back to the pairwise
++//    total. The output view is (nterms x npose x len x 1).
++// captures:
++//    ctx.output (TView<Real, 4, D>)
++#define STORE_RESIDUE_CALCULATED_ENERGIES                                      \
++  TMOL_DEVICE_FUNC(                                                            \
++      TMOL_THREAD LJLKScoringData<Real>& score_dat,                            \
++      TMOL_SHARED_REF(shared_mem_union) shared) {                              \
++    auto reduce_energies = ([&](int tid) {                                     \
++      (void)cpu_pose_accum; /* nvcc: first-capture outside the */              \
++      /* constexpr-if below, which may not introduce a capture */              \
++      (void)ctx; /* both residue branches use ctx, so nvcc must not see */     \
++      /* its first capture inside a discarded constexpr-if branch */           \
++      Real const cta_total_ljatr =                                             \
++          DeviceDispatch<D>::template reduce_in_workgroup<nt>(                 \
++              score_dat.total_ljatr,                                           \
++              shared,                                                          \
++              tmol::portable::plus_t<Real>(),                                  \
++              lane);                                                           \
++      Real const cta_total_ljrep =                                             \
++          DeviceDispatch<D>::template reduce_in_workgroup<nt>(                 \
++              score_dat.total_ljrep,                                           \
++              shared,                                                          \
++              tmol::portable::plus_t<Real>(),                                  \
++              lane);                                                           \
++      Real const cta_total_lk =                                                \
++          DeviceDispatch<D>::template reduce_in_workgroup<nt>(                 \
++              score_dat.total_lk,                                              \
++              shared,                                                          \
++              tmol::portable::plus_t<Real>(),                                  \
++              lane);                                                           \
++      if (tid == 0) {                                                          \
++        int const p = score_dat.pose_ind;                                      \
++        int const b1 = score_dat.block_ind1;                                   \
++        int const b2 = score_dat.block_ind2;                                   \
++        if (b1 == b2) {                                                        \
++          if constexpr (D == tmol::Device::CPU) {                              \
++            ctx.output[0][p][b1][0] += cta_total_ljatr;                        \
++            ctx.output[1][p][b1][0] += cta_total_ljrep;                        \
++            ctx.output[2][p][b1][0] += cta_total_lk;                           \
++          } else {                                                             \
++            accumulate<D, Real>::add(                                          \
++                ctx.output[0][p][b1][0], cta_total_ljatr);                     \
++            accumulate<D, Real>::add(                                          \
++                ctx.output[1][p][b1][0], cta_total_ljrep);                     \
++            accumulate<D, Real>::add(ctx.output[2][p][b1][0], cta_total_lk);   \
++          }                                                                    \
++        } else {                                                               \
++          Real const half_ljatr = Real(0.5) * cta_total_ljatr;                 \
++          Real const half_ljrep = Real(0.5) * cta_total_ljrep;                 \
++          Real const half_lk = Real(0.5) * cta_total_lk;                       \
++          if constexpr (D == tmol::Device::CPU) {                              \
++            /* Workgroups of one pose run serially on the host. */             \
++            ctx.output[0][p][b1][0] += half_ljatr;                             \
++            ctx.output[1][p][b1][0] += half_ljrep;                             \
++            ctx.output[2][p][b1][0] += half_lk;                                \
++            ctx.output[0][p][b2][0] += half_ljatr;                             \
++            ctx.output[1][p][b2][0] += half_ljrep;                             \
++            ctx.output[2][p][b2][0] += half_lk;                                \
++          } else {                                                             \
++            accumulate<D, Real>::add(ctx.output[0][p][b1][0], half_ljatr);     \
++            accumulate<D, Real>::add(ctx.output[1][p][b1][0], half_ljrep);     \
++            accumulate<D, Real>::add(ctx.output[2][p][b1][0], half_lk);        \
++            accumulate<D, Real>::add(ctx.output[0][p][b2][0], half_ljatr);     \
++            accumulate<D, Real>::add(ctx.output[1][p][b2][0], half_ljrep);     \
++            accumulate<D, Real>::add(ctx.output[2][p][b2][0], half_lk);        \
++          }                                                                    \
++        }                                                                      \
++      }                                                                        \
++    });                                                                        \
++    DeviceDispatch<D>::template for_each_in_workgroup<nt>(                     \
++        reduce_energies, lane);                                                \
++  }
++
+ // LOAD_TILE_INVARIANT_INTRARES_DATA
+ // captures:
+ //    pose_stack_block_coord_offset (TView<Int, 2, D>)
+@@ -830,6 +907,156 @@ TMOL_HOST_DEVICE_FUNC void ljlk_eval_rotamer_energies_by_block(
+       lane);
+ }
+ 
++template <
++    template <tmol::Device> class DeviceDispatch,
++    tmol::Device D,
++    typename Real,
++    typename Int,
++    typename launch_t,
++    typename Ctx,
++    typename Shared,
++    typename PoseAccum>
++TMOL_HOST_DEVICE_FUNC void ljlk_eval_energies_by_residue(
++    TMOL_THREAD Ctx const& ctx,
++    TMOL_SHARED_REF(Shared) shared,
++    int cta,
++    PoseAccum cpu_pose_accum,
++    WorkgroupLane<D> lane = {}) {
++  CTA_LAUNCH_T_PARAMS;
++  typedef LJLKSharedMem<Real, TILE_SIZE, MAX_N_CONN, launch_t> shared_mem_union;
++  auto atom_pair_ljlk_fn =
++      ([TMOL_CAPTURE_CTX] TMOL_DEVICE_FUNC(
++           int atom_tile_ind1,
++           int atom_tile_ind2,
++           int,
++           int,
++           TMOL_THREAD LJLKScoringData<Real> const& score_dat,
++           int cp_separation) {
++        return ljlk_atom_energy<Real, D>(
++            atom_tile_ind1,
++            atom_tile_ind2,
++            score_dat,
++            cp_separation,
++            ctx.type_params);
++      });
++
++  auto score_inter_ljlk_atom_pair =
++      ([TMOL_CAPTURE_CTX] SCORE_INTER_LJ_ATOM_PAIR(atom_pair_ljlk_fn));
++  auto score_intra_ljlk_atom_pair =
++      ([TMOL_CAPTURE_CTX] SCORE_INTRA_LJ_ATOM_PAIR(atom_pair_ljlk_fn));
++
++  auto load_block_coords_and_params_into_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_BLOCK_COORDS_AND_PARAMS_INTO_SHARED);
++
++  auto load_block_into_shared = ([TMOL_CAPTURE_CTX] LOAD_BLOCK_INTO_SHARED);
++
++  int const max_important_bond_separation = 4;
++
++  int const pose_ind = cta / (ctx.max_n_upper_triangle_inds);
++  int const block_ind_pair = cta % (ctx.max_n_upper_triangle_inds);
++
++  // We do not have to kill half of our thread blocks simply because they
++  // represent the lower triangle now that we're using upper-triangle indices
++  auto upper_triangle_ind = common::upper_triangle_inds_from_linear_index(
++      block_ind_pair, ctx.max_n_blocks + 1);
++
++  int const block_ind1 = common::get<0>(upper_triangle_ind);
++  int const block_ind2 = common::get<1>(upper_triangle_ind) - 1;
++
++  // We still kill CTAs targetting non-neighboring block pairs, though,
++  // and that can be a lot
++  if (!ctx.use_shared_compact_block_neighbors
++      && ctx.scratch_rot_neighbors[pose_ind][block_ind1][block_ind2] == 0) {
++    return;
++  }
++  int const rot_ind1 = ctx.rot_offset_for_block[pose_ind][block_ind1];
++  int const rot_ind2 = ctx.rot_offset_for_block[pose_ind][block_ind2];
++
++  if (rot_ind1 < 0 || rot_ind2 < 0) {
++    return;
++  }
++
++  int const block_type1 = ctx.block_type_ind_for_rot[rot_ind1];
++  int const block_type2 = ctx.block_type_ind_for_rot[rot_ind2];
++
++  if (block_type1 < 0 || block_type2 < 0) {
++    return;
++  }
++
++  int const n_atoms1 = ctx.block_type_n_atoms[block_type1];
++  int const n_atoms2 = ctx.block_type_n_atoms[block_type2];
++
++  auto load_tile_invariant_interres_data =
++      ([TMOL_CAPTURE_CTX] LOAD_TILE_INVARIANT_INTERRES_DATA);
++
++  auto load_interres1_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTERRES1_TILE_DATA_TO_SHARED);
++
++  auto load_interres2_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTERRES2_TILE_DATA_TO_SHARED);
++
++  auto load_interres_data_from_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTERRES_DATA_FROM_SHARED);
++
++  // Evaluate both the LJ and LK scores in separate dispatches
++  // over all atoms in the tile and the subset of heavy atoms in
++  // the tile
++  auto eval_interres_atom_pair_scores =
++      ([TMOL_CAPTURE_CTX] EVAL_INTERRES_ATOM_PAIR_SCORES_FUSED);
++
++  auto store_calculated_energies =
++      ([TMOL_CAPTURE_CTX] STORE_RESIDUE_CALCULATED_ENERGIES);
++
++  auto load_tile_invariant_intrares_data =
++      ([TMOL_CAPTURE_CTX] LOAD_TILE_INVARIANT_INTRARES_DATA);
++
++  auto load_intrares1_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTRARES1_TILE_DATA_TO_SHARED);
++
++  auto load_intrares2_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTRARES2_TILE_DATA_TO_SHARED);
++
++  auto load_intrares_data_from_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTRARES_DATA_FROM_SHARED);
++
++  // Evaluate both the LJ and LK scores in separate dispatches
++  // over all atoms in the tile and the subset of heavy atoms in
++  // the tile
++  auto eval_intrares_atom_pair_scores =
++      ([TMOL_CAPTURE_CTX] EVAL_INTRARES_ATOM_PAIR_SCORES_FUSED);
++
++  tmol::score::common::tile_evaluate_rot_pair<
++      DeviceOperations,
++      D,
++      LJLKScoringData<Real>,
++      LJLKScoringData<Real>,
++      Real,
++      TILE_SIZE>(
++      shared,
++      pose_ind,
++      rot_ind1,
++      rot_ind2,
++      block_ind1,
++      block_ind2,
++      block_type1,
++      block_type2,
++      n_atoms1,
++      n_atoms2,
++      load_tile_invariant_interres_data,
++      load_interres1_tile_data_to_shared,
++      load_interres2_tile_data_to_shared,
++      load_interres_data_from_shared,
++      eval_interres_atom_pair_scores,
++      store_calculated_energies,
++      load_tile_invariant_intrares_data,
++      load_intrares1_tile_data_to_shared,
++      load_intrares2_tile_data_to_shared,
++      load_intrares_data_from_shared,
++      eval_intrares_atom_pair_scores,
++      store_calculated_energies,
++      lane);
++}
++
+ template <
+     template <tmol::Device> class DeviceDispatch,
+     tmol::Device D,
+diff --git a/tmol/score/ljlk/potentials/ljlk_pose_score.hh b/tmol/score/ljlk/potentials/ljlk_pose_score.hh
+index dceffacb61107907d053dab26464599f044eee78..248fa0a611e570fd802d297cda19e4c9b750df48 100644
+--- a/tmol/score/ljlk/potentials/ljlk_pose_score.hh
++++ b/tmol/score/ljlk/potentials/ljlk_pose_score.hh
+@@ -104,6 +104,12 @@ struct LJLKPoseScoreDispatch {
+       //   or per block-pair (npose x nterms x len x len)
+       bool output_block_pair_energies,
+ 
++      // should the output be per-residue (npose x nterms x len x 1),
++      //   with each off-diagonal block-pair subtotal split evenly between
++      //   its two blocks? Mutually exclusive with
++      //   output_block_pair_energies.
++      bool output_block_residue_energies,
++
+       // do we need to compute gradients?
+       bool require_gradient) -> std::
+       tuple<TPack<Real, 4, D>, TPack<Vec<Real, 3>, 2, D>, TPack<Int, 3, D> >;
+diff --git a/tmol/score/ljlk/potentials/ljlk_pose_score.impl.hh b/tmol/score/ljlk/potentials/ljlk_pose_score.impl.hh
+index 7c5a327c38338483c527432fdbe48b554e60e35c..57d7d1efbd032c200180128e95db79c56bba1356 100644
+--- a/tmol/score/ljlk/potentials/ljlk_pose_score.impl.hh
++++ b/tmol/score/ljlk/potentials/ljlk_pose_score.impl.hh
+@@ -687,6 +687,11 @@ auto LJLKPoseScoreDispatch<DeviceOperations, D, Real, Int>::forward(
+     // should the output be per-pose (npose x nterms x 1 x 1)
+     //   or per block-pair (npose x nterms x len x len)
+     bool output_block_pair_energies,
++
++    // should the output be per-residue (npose x nterms x len x 1), with
++    // each off-diagonal block-pair subtotal split evenly between its two
++    // blocks? Mutually exclusive with output_block_pair_energies.
++    bool output_block_residue_energies,
+     bool require_gradient) -> std::
+     tuple<TPack<Real, 4, D>, TPack<Vec<Real, 3>, 2, D>, TPack<Int, 3, D> > {
+   using Real3 = Vec<Real, 3>;
+@@ -749,9 +754,12 @@ auto LJLKPoseScoreDispatch<DeviceOperations, D, Real, Int>::forward(
+   assert(block_type_path_distance.size(1) == max_n_block_atoms);
+   assert(block_type_path_distance.size(2) == max_n_block_atoms);
+ 
+-  // Block-pair autograd recomputes coordinate derivatives in backward.
++  // Block-pair autograd recomputes coordinate derivatives in backward; the
++  // residue-row mode is the same shape of computation, so it also defers
++  // derivative accumulation to the backward dispatch.
+   bool const accumulate_derivs =
+-      require_gradient && !output_block_pair_energies;
++      require_gradient && !output_block_pair_energies &&
++      !output_block_residue_energies;
+   auto dV_dcoords_t = accumulate_derivs
+                           ? TPack<Vec<Real, 3>, 2, D>::zeros({3, n_atoms})
+                           : TPack<Vec<Real, 3>, 2, D>::empty({3, 0});
+@@ -784,12 +792,17 @@ auto LJLKPoseScoreDispatch<DeviceOperations, D, Real, Int>::forward(
+   // removes the atomic; summing the cells is fixed-order. The CPU path below
+   // already avoids this with a serial double accumulator.
+   bool const mps_cell_reduction =
+-      D == tmol::Device::MPS && !output_block_pair_energies;
++      D == tmol::Device::MPS && !output_block_pair_energies &&
++      !output_block_residue_energies;
+   TPack<Real, 4, D> output_t;
+   TPack<Real, 4, D> cells_t;
+   if (output_block_pair_energies) {
+     output_t =
+         TPack<Real, 4, D>::zeros({3, n_poses, max_n_blocks, max_n_blocks});
++  } else if (output_block_residue_energies) {
++    // One row per block; each off-diagonal pair subtotal is split evenly
++    // between the two blocks, diagonal subtotals land on their block.
++    output_t = TPack<Real, 4, D>::zeros({3, n_poses, max_n_blocks, 1});
+   } else {
+     output_t = TPack<Real, 4, D>::zeros({3, n_poses, 1, 1});
+     if (mps_cell_reduction) {
+@@ -805,7 +818,8 @@ auto LJLKPoseScoreDispatch<DeviceOperations, D, Real, Int>::forward(
+   // The CUDA path does not allocate or access this host scratch storage.
+   std::vector<double> cpu_pose_totals;
+   if constexpr (D == tmol::Device::CPU) {
+-    if (!output_block_pair_energies) cpu_pose_totals.resize(3 * n_poses, 0.0);
++    if (!output_block_pair_energies && !output_block_residue_energies)
++      cpu_pose_totals.resize(3 * n_poses, 0.0);
+   }
+   double* cpu_pose_accum = cpu_pose_totals.data();
+ 
+@@ -881,6 +895,14 @@ auto LJLKPoseScoreDispatch<DeviceOperations, D, Real, Int>::forward(
+         ctx, shared, cta, cpu_pose_accum);
+   });
+ 
++  auto eval_energies_by_residue = ([=] TMOL_DEVICE_FUNC(int cta) {
++    typedef LJLKSharedMem<Real, TILE_SIZE, MAX_N_CONN, launch_t>
++        shared_mem_union;
++    SHARED_MEMORY shared_mem_union shared;
++    ljlk_eval_energies_by_residue<DeviceOperations, D, Real, Int, launch_t>(
++        ctx, shared, cta, cpu_pose_accum);
++  });
++
+   auto eval_energies = ([=] TMOL_DEVICE_FUNC(int cta) {
+     typedef LJLKSharedMem<Real, TILE_SIZE, MAX_N_CONN, launch_t>
+         shared_mem_union;
+@@ -920,6 +942,12 @@ auto LJLKPoseScoreDispatch<DeviceOperations, D, Real, Int>::forward(
+   }
+ 
+   if (D == tmol::Device::MPS) {
++    // Residue-row output has no Metal entry point yet; fail loudly rather
++    // than silently scoring the wrong shape.
++    if (output_block_residue_energies) {
++      throw std::runtime_error(
++          "LJ/LK per-residue output is not supported on Metal yet");
++    }
+     // Metal cannot launch a device lambda -- there is nowhere for a closure
+     // to live, and entry points are compiled by a separate toolchain -- so
+     // the same kernel body is reached through a named entry rather than
+@@ -949,7 +977,8 @@ auto LJLKPoseScoreDispatch<DeviceOperations, D, Real, Int>::forward(
+           mgr, cells_t.view, output_t.view);
+     }
+   } else if (
+-      !output_block_pair_energies && use_shared_compact_block_neighbors) {
++      !output_block_pair_energies && !output_block_residue_energies &&
++      use_shared_compact_block_neighbors) {
+     if (require_gradient) {
+       score::common::sphere_overlap::launch_precomputed_block_neighbors<
+           DeviceOperations,
+@@ -973,6 +1002,12 @@ auto LJLKPoseScoreDispatch<DeviceOperations, D, Real, Int>::forward(
+           max_n_blocks,
+           eval_energies_by_block);
+     }
++  } else if (output_block_residue_energies) {
++    // Per-residue rows: same traversal as block-pair mode, but each CTA
++    // adds its subtotal (halved for off-diagonal pairs) to the two block
++    // rows instead of writing a pair cell.
++    DeviceOperations<D>::template foreach_pose_workgroup<launch_t>(
++        mgr, n_poses, max_n_upper_triangle_inds, eval_energies_by_residue);
+   } else if (output_block_pair_energies) {
+     DeviceOperations<D>::template foreach_pose_workgroup<launch_t>(
+         mgr, n_poses, max_n_upper_triangle_inds, eval_energies_by_block);
+@@ -1017,7 +1052,7 @@ auto LJLKPoseScoreDispatch<DeviceOperations, D, Real, Int>::forward(
+   }
+ 
+   if constexpr (D == tmol::Device::CPU) {
+-    if (!output_block_pair_energies) {
++    if (!output_block_pair_energies && !output_block_residue_energies) {
+       for (int p = 0; p < n_poses; ++p) {
+         for (int term = 0; term < 3; ++term) {
+           output[term][p][0][0] = cpu_pose_accum[3 * p + term];
+diff --git a/tmol/score/lk_ball/_lk_ball_energy_term.py b/tmol/score/lk_ball/_lk_ball_energy_term.py
+index 0e924ef29ae3c09925e5bda714298c5670c706f3..b0e142bf45843ad0cc2b1406fab5e53cebfbef64 100644
+--- a/tmol/score/lk_ball/_lk_ball_energy_term.py
++++ b/tmol/score/lk_ball/_lk_ball_energy_term.py
+@@ -359,6 +359,77 @@ class LKBallEnergyTerm(AtomTypeDependentTerm, HBondDependentTerm):
+ 
+         return _lk_ball_pose_score(*args)
+ 
++    def pose_score_lk_ball_residue(self, *args):
++        from tmol.score.lk_ball.potentials._compiled import _lk_ball_pose_score
++
++        # TermResidueScoringModule appends (neighbors, True) after the
++        # static tail, so the wrapper tail is one argument longer than
++        # pose_score_lk_ball's.
++        common_args = args[:-6]
++        (
++            pose_stack,
++            hbond_params,
++            lk_ball_params,
++            block_pair_scoring,
++            shared_block_neighbors,
++            residue_flag,
++        ) = args[-6:]
++
++        water_coords = self._gen_waters(
++            (*common_args[:12], pose_stack._lk_ball_no_lockstep, *common_args[12:]),
++            pose_stack,
++            hbond_params,
++        )
++
++        args = [
++            *common_args,
++            pose_stack.inter_residue_connections,
++            pose_stack.inter_block_bondsep.near_blocks,
++            pose_stack.inter_block_bondsep.bondsep,
++            pose_stack.packed_block_types.n_atoms,
++            pose_stack.packed_block_types.n_conn,
++            pose_stack.packed_block_types.conn_atom,
++            lk_ball_params.tile_n_polar_atoms,
++            lk_ball_params.tile_n_occluder_atoms,
++            lk_ball_params.tile_pol_occ_inds,
++            lk_ball_params.tile_lk_ball_params,
++            pose_stack.packed_block_types.bond_separation,
++            self._lk_ball_global_params,
++            # max_dis as host scalar for detect-neighbors call
++            self._max_dis,
++            water_coords,
++            block_pair_scoring,
++            shared_block_neighbors,
++            getattr(pose_stack, "_lk_ball_allow_split_backward", False),
++            residue_flag,
++        ]
++        if common_args[0].dtype == torch.float64:
++            _convert_float64(args)
++
++        return _lk_ball_pose_score(*args)
++
++    def render_residue_scoring_module(self, pose_stack: PoseStack):
++        from tmol.score.common._scoring_module import (
++            TermResidueScoringModule,
++            ZeroTermPoseScoringModule,
++        )
++
++        if self.pose_score_term_is_invariant_zero(pose_stack):
++            return ZeroTermPoseScoringModule(
++                self.class_name(),
++                len(self.score_types()),
++                pose_stack.n_poses,
++                pose_stack.device,
++                residue_rows=True,
++                max_n_blocks=pose_stack.max_n_blocks,
++            )
++        return TermResidueScoringModule(
++            self.class_name(),
++            pose_stack,
++            self.get_score_term_attributes(pose_stack),
++            self.pose_score_lk_ball_residue,
++        )
++
+     def rotamer_score_lk_ball(self, *args):
+         from tmol.score.lk_ball.potentials._compiled import (
+             _lk_ball_rotamer_score_shared,
+diff --git a/tmol/score/lk_ball/potentials/compiled.ops.cpp b/tmol/score/lk_ball/potentials/compiled.ops.cpp
+index 6b61240d85c4c0f33e0b7515ee96f43e93389216..8728f621c8423019449aeec3c82c64d4d54fa71b 100644
+--- a/tmol/score/lk_ball/potentials/compiled.ops.cpp
++++ b/tmol/score/lk_ball/potentials/compiled.ops.cpp
+@@ -439,7 +439,8 @@ class LKBallPoseScoreOp
+       Tensor water_coords,
+       bool output_block_pair_energies,
+       Tensor shared_compact_block_neighbors,
+-      bool allow_split_backward) {
++      bool allow_split_backward,
++      bool output_block_residue_energies) {
+     tmol::native::Tensor score;
+     tmol::native::Tensor block_neighbors;
+ 
+@@ -488,14 +489,21 @@ class LKBallPoseScoreOp
+                   (Real)max_dis,
+                   TCAST(water_coords),
+                   TCAST(shared_compact_block_neighbors),
+-                  output_block_pair_energies);
++                  output_block_pair_energies,
++                  output_block_residue_energies);
+ 
+           score = std::get<0>(result).tensor;
+           block_neighbors = std::get<1>(result).tensor;
+         }));
+ 
+     if (!output_block_pair_energies) {
+-      score = score.reshape({score.size(0), score.size(1)});
++      if (output_block_residue_energies) {
++        // (n_terms, npose, len, 1) -> (n_terms, npose, len)
++        score = score.reshape(
++            {score.size(0), score.size(1), score.size(2)});
++      } else {
++        score = score.reshape({score.size(0), score.size(1)});
++      }
+     }
+ 
+     auto max_n_rots_per_pose_tp =
+@@ -536,6 +544,7 @@ class LKBallPoseScoreOp
+          shared_compact_block_neighbors});
+ 
+     ctx->saved_data["block_pair_scoring"] = output_block_pair_energies;
++    ctx->saved_data["residue_scoring"] = output_block_residue_energies;
+     ctx->saved_data["allow_split_backward"] = allow_split_backward;
+ 
+     auto returned_neighbors = shared_compact_block_neighbors.numel() != 0
+@@ -548,7 +557,7 @@ class LKBallPoseScoreOp
+   }
+ 
+   static tensor_list backward(AutogradContext* ctx, tensor_list grad_outputs) {
+-    tensor_list gradients(30);
++    tensor_list gradients(31);
+     if (!grad_outputs[0].defined()) {
+       return gradients;
+     }
+@@ -596,7 +605,16 @@ class LKBallPoseScoreOp
+ 
+     bool block_pair_scoring = ctx->saved_data["block_pair_scoring"].toBool();
+     if (!block_pair_scoring) {
+-      dTdV = dTdV.unsqueeze(-1).unsqueeze(-1);
++      bool residue_scoring = ctx->saved_data["residue_scoring"].toBool();
++      if (residue_scoring) {
++        // Residue-row cotangents (n_terms, poses, len): fold into the
++        // equivalent block-pair cotangents, (W[b1] + W[b2]) / 2 per stored
++        // canonical cell, before the pair-mode backward dispatch.
++        auto w = dTdV.unsqueeze(-1);
++        dTdV = (w + w.transpose(-1, -2)) * 0.5;
++      } else {
++        dTdV = dTdV.unsqueeze(-1).unsqueeze(-1);
++      }
+     }
+     // The upstream gradient is a slice of the score function's concatenated
+     // per-term scores, so its data pointer carries that slice's offset. The
+@@ -937,7 +955,8 @@ std::vector<Tensor> lkball_pose_score(
+     Tensor water_coords,
+     bool output_block_pair_energies,
+     Tensor shared_compact_block_neighbors,
+-    bool allow_split_backward = false) {
++    bool allow_split_backward = false,
++    bool output_block_residue_energies = false) {
+   return LKBallPoseScoreOp::apply(
+       // common params
+       rot_coords,
+@@ -972,7 +991,8 @@ std::vector<Tensor> lkball_pose_score(
+       water_coords,
+       output_block_pair_energies,
+       shared_compact_block_neighbors,
+-      allow_split_backward);
++      allow_split_backward,
++      output_block_residue_energies);
+ }
+ 
+ std::vector<Tensor> lkball_rotamer_score(
+@@ -1133,7 +1153,8 @@ TMOL_LIBRARY(tmol_lk_ball, m) {
+       "Tensor _11, int _12, Tensor _13, Tensor _14, Tensor _15, Tensor _16, "
+       "Tensor _17, Tensor _18, Tensor _19, Tensor _20, Tensor _21, Tensor _22, "
+       "Tensor _23, Tensor _24, float _25, Tensor _26, bool _27, Tensor _28, "
+-      "bool allow_split_backward=False) -> Tensor[] _0",
++      "bool allow_split_backward=False, "
++      "bool output_block_residue_energies=False) -> Tensor[] _0",
+       TMOL_FN(&lkball_pose_score));
+   m.def("lk_ball_rotamer_score", TMOL_FN(&lkball_rotamer_score));
+   m.def("lk_ball_rotamer_score_shared", TMOL_FN(&lkball_rotamer_score_shared));
+diff --git a/tmol/score/lk_ball/potentials/lk_ball_kernels.hh b/tmol/score/lk_ball/potentials/lk_ball_kernels.hh
+index 0641ffb37d11f11c7f73fafbd9a5d9c34e8d8ca2..54fdfadb3846077949edcd879381e2a7eb66b6a2 100644
+--- a/tmol/score/lk_ball/potentials/lk_ball_kernels.hh
++++ b/tmol/score/lk_ball/potentials/lk_ball_kernels.hh
+@@ -277,6 +277,109 @@ TMOL_HOST_DEVICE_FUNC int interres_count_pair_separation(
+         reduce_energies, lane);                                              \
+   }
+ 
++// STORE_RESIDUE_CALCULATED_ENERGIES
++//    per-residue rows over all four lk_ball channels: off-diagonal block-pair
++//    subtotals split evenly between the two blocks, diagonal subtotals land
++//    wholly on their block. Output view is (1 x npose x len x 1); CTAs of
++//    different block pairs accumulate into the same row, so GPU adds must be
++//    atomic and CPU paths write plain +=.
++// captures:
++//    ctx.output (TView<Real, 4, D>)
++#define STORE_RESIDUE_CALCULATED_ENERGIES                                      \
++  TMOL_DEVICE_FUNC(                                                            \
++      TMOL_THREAD LKBallScoringData<Real>& score_dat,                          \
++      TMOL_SHARED_REF(Shared) shared) {                                        \
++    auto reduce_energies = ([&](int tid) {                                     \
++      (void)ctx; /* nvcc must not see the first capture of ctx inside */       \
++      /* a discarded constexpr-if branch below */                              \
++      Real const cta_total_lk_ball_iso =                                       \
++          DeviceDispatch<Dev>::template reduce_in_workgroup<nt>(               \
++              score_dat.pair_data.total_lk_ball_iso,                           \
++              shared,                                                          \
++              tmol::portable::plus_t<Real>(),                                  \
++              lane);                                                           \
++      Real const cta_total_lk_ball =                                           \
++          DeviceDispatch<Dev>::template reduce_in_workgroup<nt>(               \
++              score_dat.pair_data.total_lk_ball,                               \
++              shared,                                                          \
++              tmol::portable::plus_t<Real>(),                                  \
++              lane);                                                           \
++      Real const cta_total_lk_bridge =                                         \
++          DeviceDispatch<Dev>::template reduce_in_workgroup<nt>(               \
++              score_dat.pair_data.total_lk_bridge,                             \
++              shared,                                                          \
++              tmol::portable::plus_t<Real>(),                                  \
++              lane);                                                           \
++      Real const cta_total_lk_bridge_uncpl =                                   \
++          DeviceDispatch<Dev>::template reduce_in_workgroup<nt>(               \
++              score_dat.pair_data.total_lk_bridge_uncpl,                       \
++              shared,                                                          \
++              tmol::portable::plus_t<Real>(),                                  \
++              lane);                                                           \
++      if (tid == 0) {                                                          \
++        int const p = score_dat.pair_data.pose_ind;                            \
++        int const b1 = score_dat.r1.block_ind;                                 \
++        int const b2 = score_dat.r2.block_ind;                                 \
++        if (b1 == b2) {                                                        \
++          if constexpr (Dev == tmol::Device::CPU) {                            \
++            ctx.output[w_lk_ball_iso][p][b1][0] += cta_total_lk_ball_iso;      \
++            ctx.output[w_lk_ball][p][b1][0] += cta_total_lk_ball;              \
++            ctx.output[w_lk_bridge][p][b1][0] += cta_total_lk_bridge;          \
++            ctx.output[w_lk_bridge_uncpl][p][b1][0] +=                         \
++                cta_total_lk_bridge_uncpl;                                     \
++          } else {                                                             \
++            accumulate<Dev, Real>::add(                                        \
++                ctx.output[w_lk_ball_iso][p][b1][0], cta_total_lk_ball_iso);   \
++            accumulate<Dev, Real>::add(                                        \
++                ctx.output[w_lk_ball][p][b1][0], cta_total_lk_ball);           \
++            accumulate<Dev, Real>::add(                                        \
++                ctx.output[w_lk_bridge][p][b1][0], cta_total_lk_bridge);       \
++            accumulate<Dev, Real>::add(                                        \
++                ctx.output[w_lk_bridge_uncpl][p][b1][0],                       \
++                cta_total_lk_bridge_uncpl);                                    \
++          }                                                                    \
++        } else {                                                               \
++          Real const half_lk_ball_iso = Real(0.5) * cta_total_lk_ball_iso;     \
++          Real const half_lk_ball = Real(0.5) * cta_total_lk_ball;             \
++          Real const half_lk_bridge = Real(0.5) * cta_total_lk_bridge;         \
++          Real const half_lk_bridge_uncpl =                                    \
++              Real(0.5) * cta_total_lk_bridge_uncpl;                           \
++          if constexpr (Dev == tmol::Device::CPU) {                            \
++            ctx.output[w_lk_ball_iso][p][b1][0] += half_lk_ball_iso;           \
++            ctx.output[w_lk_ball_iso][p][b2][0] += half_lk_ball_iso;           \
++            ctx.output[w_lk_ball][p][b1][0] += half_lk_ball;                   \
++            ctx.output[w_lk_ball][p][b2][0] += half_lk_ball;                   \
++            ctx.output[w_lk_bridge][p][b1][0] += half_lk_bridge;               \
++            ctx.output[w_lk_bridge][p][b2][0] += half_lk_bridge;               \
++            ctx.output[w_lk_bridge_uncpl][p][b1][0] += half_lk_bridge_uncpl;   \
++            ctx.output[w_lk_bridge_uncpl][p][b2][0] += half_lk_bridge_uncpl;   \
++          } else {                                                             \
++            accumulate<Dev, Real>::add(                                        \
++                ctx.output[w_lk_ball_iso][p][b1][0], half_lk_ball_iso);        \
++            accumulate<Dev, Real>::add(                                        \
++                ctx.output[w_lk_ball_iso][p][b2][0], half_lk_ball_iso);        \
++            accumulate<Dev, Real>::add(                                        \
++                ctx.output[w_lk_ball][p][b1][0], half_lk_ball);                \
++            accumulate<Dev, Real>::add(                                        \
++                ctx.output[w_lk_ball][p][b2][0], half_lk_ball);                \
++            accumulate<Dev, Real>::add(                                        \
++                ctx.output[w_lk_bridge][p][b1][0], half_lk_bridge);            \
++            accumulate<Dev, Real>::add(                                        \
++                ctx.output[w_lk_bridge][p][b2][0], half_lk_bridge);            \
++            accumulate<Dev, Real>::add(                                        \
++                ctx.output[w_lk_bridge_uncpl][p][b1][0],                       \
++                half_lk_bridge_uncpl);                                         \
++            accumulate<Dev, Real>::add(                                        \
++                ctx.output[w_lk_bridge_uncpl][p][b2][0],                       \
++                half_lk_bridge_uncpl);                                         \
++          }                                                                    \
++        }                                                                      \
++      }                                                                        \
++    });                                                                        \
++    DeviceDispatch<Dev>::template for_each_in_workgroup<nt>(                   \
++        reduce_energies, lane);                                                \
++  }
++
+ #define STORE_ROTAMER_CALCULATED_ENERGIES                                  \
+   TMOL_DEVICE_FUNC(                                                        \
+       TMOL_THREAD LKBallScoringData<Real>& score_dat,                      \
+@@ -627,6 +730,207 @@ TMOL_HOST_DEVICE_FUNC void lk_ball_eval_energies_by_block(
+       lane);
+ }
+ 
++// Per-residue row scoring, forward pass. Same traversal as the block-pair
++// kernel; the canonical subtotal of each block pair is accumulated (halved
++// for off-diagonal pairs) into the two block rows instead of stored as a
++// pair cell.
++template <
++    template <tmol::Device> class DeviceDispatch,
++    tmol::Device Dev,
++    typename Real,
++    typename Int,
++    typename launch_t,
++    typename Ctx,
++    typename Shared,
++    // The compact launcher splits a large neighbour list into an inter-only
++    // and an intra-only pass over the same triangular candidate ids, so the
++    // body has to be told which kind of pair to score. Defaulting both to
++    // InterAndIntra keeps every other caller -- and the CPU and Metal front
++    // ends, which never split -- unchanged.
++    common::TilePairMode PairMode = common::TilePairMode::InterAndIntra,
++    common::TilePairMode IndexMode = PairMode>
++TMOL_HOST_DEVICE_FUNC void lk_ball_eval_energies_by_block_residue(
++    TMOL_THREAD Ctx const& ctx,
++    TMOL_SHARED_REF(Shared) shared,
++    int cta,
++    WorkgroupLane<Dev> lane = {}) {
++  CTA_LAUNCH_T_PARAMS;
++  constexpr auto pair_mode = PairMode;
++  constexpr auto index_mode = IndexMode;
++  auto score_inter_lk_ball_atom_pair = ([TMOL_CAPTURE_CTX] TMOL_DEVICE_FUNC(
++                                            int pol_start,
++                                            int occ_start,
++                                            int pol_ind,
++                                            int occ_ind,
++                                            TMOL_THREAD LKBallScoringData<Real>&
++                                                inter_dat,
++                                            bool polar_first) {
++    int pol_tile_ind =
++        (polar_first ? inter_dat.r1 : inter_dat.r2).pol_occ_tile_inds[pol_ind];
++    int occ_tile_ind =
++        (polar_first ? inter_dat.r2 : inter_dat.r1).pol_occ_tile_inds[occ_ind];
++    int separation = interres_count_pair_separation<TILE_SIZE>(
++        inter_dat,
++        (polar_first ? pol_tile_ind : occ_tile_ind),
++        (polar_first ? occ_tile_ind : pol_tile_ind));
++    lk_ball_Vt<Real> E = lk_ball_atom_energy_full<MAX_N_WATER>(
++        pol_ind,
++        occ_ind,
++        pol_tile_ind,
++        occ_tile_ind,
++        pol_start,
++        occ_start,
++        polar_first ? inter_dat.r1 : inter_dat.r2,
++        polar_first ? inter_dat.r2 : inter_dat.r1,
++        inter_dat.pair_data,
++        separation);
++    inter_dat.pair_data.total_lk_ball_iso += E.lkball_iso;
++    inter_dat.pair_data.total_lk_ball += E.lkball;
++    inter_dat.pair_data.total_lk_bridge += E.lkbridge;
++    inter_dat.pair_data.total_lk_bridge_uncpl += E.lkbridge_uncpl;
++  });
++
++  auto score_intra_lk_ball_atom_pair = ([TMOL_CAPTURE_CTX] TMOL_DEVICE_FUNC(
++                                            int pol_start,
++                                            int occ_start,
++                                            int pol_ind,
++                                            int occ_ind,
++                                            TMOL_THREAD LKBallScoringData<Real>&
++                                                intra_dat,
++                                            bool polar_first) {
++    int pol_tile_ind =
++        (polar_first ? intra_dat.r1 : intra_dat.r2).pol_occ_tile_inds[pol_ind];
++    int occ_tile_ind =
++        (polar_first ? intra_dat.r2 : intra_dat.r1).pol_occ_tile_inds[occ_ind];
++    int const pol_atom_ind = pol_start + pol_tile_ind;
++    int const occ_atom_ind = occ_start + occ_tile_ind;
++
++    int const separation =
++        ctx.block_type_path_distance[intra_dat.r1.block_type][pol_atom_ind]
++                                    [occ_atom_ind];
++    lk_ball_Vt<Real> E = lk_ball_atom_energy_full<MAX_N_WATER>(
++        pol_ind,
++        occ_ind,
++        pol_tile_ind,
++        occ_tile_ind,
++        pol_start,
++        occ_start,
++        polar_first ? intra_dat.r1 : intra_dat.r2,
++        polar_first ? intra_dat.r2 : intra_dat.r1,
++        intra_dat.pair_data,
++        separation);
++    intra_dat.pair_data.total_lk_ball_iso += E.lkball_iso;
++    intra_dat.pair_data.total_lk_ball += E.lkball;
++    intra_dat.pair_data.total_lk_bridge += E.lkbridge;
++    intra_dat.pair_data.total_lk_bridge_uncpl += E.lkbridge_uncpl;
++  });
++
++  int const max_important_bond_separation = 4;
++
++  auto pair_indices = lk_ball_pose_pair_indices<index_mode>(
++      cta, ctx.max_n_blocks, ctx.n_block_pairs);
++  int const pose_ind = common::get<0>(pair_indices);
++  int const block_ind1 = common::get<1>(pair_indices);
++  int const block_ind2 = common::get<2>(pair_indices);
++  if constexpr (pair_mode != index_mode) {
++    if constexpr (pair_mode == common::TilePairMode::Inter) {
++      if (block_ind1 == block_ind2) return;
++    } else {
++      if (block_ind1 != block_ind2) return;
++    }
++  }
++
++  // We still kill CTAs targetting non-neighboring block pairs, though,
++  // and that can be a lot
++  if (!ctx.use_shared_compact_block_neighbors
++      && ctx.scratch_rot_neighbors[pose_ind][block_ind1][block_ind2] == 0) {
++    return;
++  }
++  int const rot_ind1 = ctx.rot_offset_for_block[pose_ind][block_ind1];
++  int const rot_ind2 = ctx.rot_offset_for_block[pose_ind][block_ind2];
++
++  if (rot_ind1 < 0 || rot_ind2 < 0) {
++    return;
++  }
++  //   printf("Scoring lk ball pose %d block pair %d %d\n", pose_ind,
++  //   block_ind1, block_ind2);
++
++  int const block_type1 = ctx.block_type_ind_for_rot[rot_ind1];
++  int const block_type2 = ctx.block_type_ind_for_rot[rot_ind2];
++
++  int const n_atoms1 = ctx.block_type_n_atoms[block_type1];
++  int const n_atoms2 = ctx.block_type_n_atoms[block_type2];
++
++  auto load_tile_invariant_interres_data =
++      ([TMOL_CAPTURE_CTX] LOAD_TILE_INVARIANT_INTERRES_DATA);
++
++  auto load_interres1_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTERRES1_TILE_DATA_TO_SHARED);
++
++  auto load_interres2_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTERRES2_TILE_DATA_TO_SHARED);
++
++  auto load_interres_data_from_shared =
++      ([TMOL_CAPTURE_CTX](
++           int,
++           int,
++           TMOL_SHARED_REF(Shared),
++           TMOL_THREAD LKBallScoringData<Real>&) {});
++
++  auto eval_interres_atom_pair_scores =
++      ([TMOL_CAPTURE_CTX] EVAL_INTERRES_ATOM_PAIR_SCORES);
++
++  auto store_calculated_energies =
++      ([TMOL_CAPTURE_CTX] STORE_RESIDUE_CALCULATED_ENERGIES);
++
++  auto load_tile_invariant_intrares_data =
++      ([TMOL_CAPTURE_CTX] LOAD_TILE_INVARIANT_INTRARES_DATA);
++
++  auto load_intrares1_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTRARES1_TILE_DATA_TO_SHARED);
++
++  auto load_intrares2_tile_data_to_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTRARES2_TILE_DATA_TO_SHARED);
++
++  auto load_intrares_data_from_shared =
++      ([TMOL_CAPTURE_CTX] LOAD_INTRARES_DATA_FROM_SHARED);
++
++  auto eval_intrares_atom_pair_scores =
++      ([TMOL_CAPTURE_CTX] EVAL_INTRARES_ATOM_PAIR_SCORES);
++
++  tmol::score::common::tile_evaluate_rot_pair<
++      DeviceDispatch,
++      Dev,
++      LKBallScoringData<Real>,
++      LKBallScoringData<Real>,
++      Real,
++      TILE_SIZE,
++      pair_mode>(
++      shared,
++      pose_ind,
++      rot_ind1,
++      rot_ind2,
++      block_ind1,
++      block_ind2,
++      block_type1,
++      block_type2,
++      n_atoms1,
++      n_atoms2,
++      load_tile_invariant_interres_data,
++      load_interres1_tile_data_to_shared,
++      load_interres2_tile_data_to_shared,
++      load_interres_data_from_shared,
++      eval_interres_atom_pair_scores,
++      store_calculated_energies,
++      load_tile_invariant_intrares_data,
++      load_intrares1_tile_data_to_shared,
++      load_intrares2_tile_data_to_shared,
++      load_intrares_data_from_shared,
++      eval_intrares_atom_pair_scores,
++      store_calculated_energies,
++      lane);
++}
++
+ // Derivative evaluation, backward pass. Same tiling and the same atom-pair
+ // traversal as the energy kernel; each pair scatters into the two
+ // derivative accumulators instead of reducing into a score.
+@@ -1061,6 +1365,7 @@ TMOL_HOST_DEVICE_FUNC void lk_ball_eval_rotamer_energies_by_block(
+ #undef LOAD_INTERRES_DATA_FROM_SHARED
+ #undef EVAL_INTERRES_ATOM_PAIR_SCORES
+ #undef STORE_POSE_CALCULATED_ENERGIES
++#undef STORE_RESIDUE_CALCULATED_ENERGIES
+ #undef STORE_ROTAMER_CALCULATED_ENERGIES
+ #undef LOAD_TILE_INVARIANT_INTRARES_DATA
+ #undef LOAD_INTRARES1_TILE_DATA_TO_SHARED
+diff --git a/tmol/score/lk_ball/potentials/lk_ball_pose_score.hh b/tmol/score/lk_ball/potentials/lk_ball_pose_score.hh
+index 67e3093c983b906fbe35ad7d8b9c5d367bbe7c19..e4ced9cc92b6f8a534e06683d0874c0492c7da21 100644
+--- a/tmol/score/lk_ball/potentials/lk_ball_pose_score.hh
++++ b/tmol/score/lk_ball/potentials/lk_ball_pose_score.hh
+@@ -87,7 +87,8 @@ struct LKBallPoseScoreDispatch {
+       Real max_dis,
+       TView<Vec<Real, 3>, 2, Dev> water_coords,
+       TView<Int, 1, Dev> shared_compact_block_neighbors,
+-      bool output_block_pair_energies)
++      bool output_block_pair_energies,
++      bool output_block_residue_energies = false)
+       -> std::tuple<TPack<Real, 4, Dev>, TPack<Int, 3, Dev>>;
+ 
+   static auto backward(
+diff --git a/tmol/score/lk_ball/potentials/lk_ball_pose_score.impl.hh b/tmol/score/lk_ball/potentials/lk_ball_pose_score.impl.hh
+index fb44e1b196f25af6a5b282b8ecfafc2dd956df94..e68ac19856cd034657ed15e766780736f8d15a65 100644
+--- a/tmol/score/lk_ball/potentials/lk_ball_pose_score.impl.hh
++++ b/tmol/score/lk_ball/potentials/lk_ball_pose_score.impl.hh
+@@ -508,7 +508,8 @@ class LKBallPoseScoreDispatch {
+       Real max_dis,
+       TView<Vec<Real, 3>, 2, Dev> water_coords,
+       TView<Int, 1, Dev> shared_compact_block_neighbors,
+-      bool output_block_pair_energies)
++      bool output_block_pair_energies,
++      bool output_block_residue_energies = false)
+       -> std::tuple<TPack<Real, 4, Dev>, TPack<Int, 3, Dev>> {
+     using tmol::score::common::accumulate;
+     using Real3 = Vec<Real, 3>;
+@@ -550,6 +551,9 @@ class LKBallPoseScoreDispatch {
+     if (output_block_pair_energies) {
+       output_t = TPack<Real, 4, Dev>::zeros(
+           {n_lk_ball_score_types, n_poses, max_n_blocks, max_n_blocks});
++    } else if (output_block_residue_energies) {
++      output_t = TPack<Real, 4, Dev>::zeros(
++          {n_lk_ball_score_types, n_poses, max_n_blocks, 1});
+     } else {
+       output_t =
+           TPack<Real, 4, Dev>::zeros({n_lk_ball_score_types, n_poses, 1, 1});
+@@ -622,6 +626,36 @@ class LKBallPoseScoreDispatch {
+ #endif
+     });
+ 
++    auto eval_energies_by_block_residue = ([=] TMOL_DEVICE_FUNC(
++#ifdef __NVCC__
++                                               int cta, auto pair_mode_tag) {
++#else
++                                               int cta) {
++#endif
++      SHARED_MEMORY shared_mem_union shared;
++#ifdef __NVCC__
++      // Same tag forwarding as the block-pair kernel: the launcher may split
++      // into inter/intra passes, and the row kernel must mirror that split.
++      lk_ball_eval_energies_by_block_residue<
++          DeviceDispatch,
++          Dev,
++          Real,
++          Int,
++          launch_t,
++          std::decay_t<decltype(ctx)>,
++          shared_mem_union,
++          decltype(pair_mode_tag)::value,
++          decltype(pair_mode_tag)::index_mode>(ctx, shared, cta);
++#else
++      lk_ball_eval_energies_by_block_residue<
++          DeviceDispatch,
++          Dev,
++          Real,
++          Int,
++          launch_t>(ctx, shared, cta);
++#endif
++    });
++
+     // Build block neighbors before dispatching LK-ball pair scoring.
+     if (!use_shared_compact_block_neighbors) {
+       score::common::sphere_overlap::
+@@ -643,6 +677,19 @@ class LKBallPoseScoreDispatch {
+               scratch_rot_neighbors,
+               max_dis);
+     }
++    if (output_block_residue_energies && Dev == tmol::Device::MPS) {
++      // Residue-row output has no Metal entry point yet; fail loudly rather
++      // than silently scoring the wrong shape.
++      throw std::runtime_error(
++          "LK-ball per-residue output is not supported on Metal yet");
++    }
++    if (output_block_residue_energies) {
++      // Per-residue rows: full triangular traversal through the same
++      // launcher as block-pair mode; the row kernel splits the canonical
++      // subtotals across the two block rows instead of writing a cell.
++      launch_lk_ball_pose_pair_workgroups<DeviceDispatch, Dev, launch_t>(
++          mgr, n_poses, max_n_blocks, eval_energies_by_block_residue);
++    } else {
+ #ifdef __NVCC__
+     if (!output_block_pair_energies && use_shared_compact_block_neighbors) {
+       launch_lk_ball_compact_pose_pair_workgroups<
+@@ -704,6 +751,7 @@ class LKBallPoseScoreDispatch {
+           mgr, n_poses, max_n_blocks, eval_energies_by_block);
+     }
+ #endif
++    }
+ 
+     return {output_t, scratch_rot_neighbors_t};
+   }
+diff --git a/tmol/tests/score/common/test_scoring_module.py b/tmol/tests/score/common/test_scoring_module.py
+index bd057d6fbe00a188869d0c0c1a56f5eb54678cb9..fd5ccc0ce463e8972e6ee0bbd203bc4bb6762c51 100644
+--- a/tmol/tests/score/common/test_scoring_module.py
++++ b/tmol/tests/score/common/test_scoring_module.py
+@@ -16,7 +16,7 @@ def test_float64_static_parameters_are_built_lazily() -> None:
+         lambda *args: args,
+     )
+     module.common_parameters = []
+-    module._build_static_tails(False)
++    module._build_static_tails((False,))
+ 
+     assert module._static_tail_f64 is None
+ 
+diff --git a/tmol/tests/score/elec/test_residue_rows.py b/tmol/tests/score/elec/test_residue_rows.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2848b826f80bac32d8072027d0b01429c4540873
+--- /dev/null
++++ b/tmol/tests/score/elec/test_residue_rows.py
+@@ -0,0 +1,127 @@
++"""Electrostatics per-residue (block-row) scoring: native operator guards.
++
++Mirrors tmol.tests.score.ljlk.test_residue_rows for the single-lane elec
++term: row semantics, conservation, VJP, batch invariance.
++"""
++
++import pathlib
++
++import pytest
++import torch
++
++import tmol
++from tmol import PoseStackBuilder
++
++PDB_1UBQ = pathlib.Path(__file__).parents[3] / "tests" / "data" / "pdb" / "1ubq.pdb"
++
++
++@pytest.fixture
++def ubq_pose(torch_device):
++    from tmol.io._structure_io import pose_stack_from_file
++
++    return pose_stack_from_file(str(PDB_1UBQ), torch_device)
++
++
++def _elec_term(pose):
++    score_function = tmol.beta2016_score_function(pose.device)
++    return next(
++        t
++        for t in score_function.all_terms()
++        if type(t).__name__ == "ElecEnergyTerm"
++    )
++
++
++def _rel_l2(a, b):
++    denom = b.norm().clamp_min(1e-30)
++    return (a - b).norm() / denom
++
++
++def test_native_residue_rows_match_dense(ubq_pose):
++    from tmol.ops._score_utils import per_residue_block_pair_energies
++
++    device = ubq_pose.device
++    term = _elec_term(ubq_pose)
++    dense = term.render_block_pair_scoring_module(ubq_pose)
++    native = term.render_residue_scoring_module(ubq_pose)
++
++    coords = ubq_pose.coords.clone()
++    matrix = dense(coords)
++    reference = per_residue_block_pair_energies(matrix)
++    rows = native(coords)
++
++    assert rows.shape == reference.shape == (1, 1, ubq_pose.max_n_blocks)
++    rtol, atol = (2e-5, 2e-5) if device.type == "cuda" else (1e-4, 1e-3)
++    torch.testing.assert_close(rows, reference, rtol=rtol, atol=atol)
++
++    torch.testing.assert_close(
++        rows.sum(dim=-1), matrix.sum(dim=(-1, -2)), rtol=2e-5, atol=2e-5
++    )
++
++
++def test_native_residue_rows_vjp(ubq_pose):
++    device = ubq_pose.device
++    term = _elec_term(ubq_pose)
++    native = term.render_residue_scoring_module(ubq_pose)
++    whole = term.render_whole_pose_scoring_module(ubq_pose)
++
++    coords = ubq_pose.coords.clone().requires_grad_(True)
++
++    def _grad(fn):
++        if coords.grad is not None:
++            coords.grad = None
++        out = fn(coords)
++        out.sum().backward()
++        return coords.grad.detach().clone()
++
++    def _native_grad(c):
++        return native(c).sum()
++
++    if device.type == "cuda":
++        ref_grad = _grad(lambda c: whole(c).sum())
++        ref_grad_repeat = _grad(lambda c: whole(c).sum())
++        nat_grad = _grad(_native_grad)
++        noise = _rel_l2(ref_grad_repeat, ref_grad)
++        assert _rel_l2(nat_grad, ref_grad) <= 2 * noise + 1e-6
++    else:
++        ref_grad = _grad(lambda c: whole(c).sum())
++        nat_grad = _grad(_native_grad)
++        torch.testing.assert_close(nat_grad, ref_grad, rtol=1e-5, atol=1e-5)
++
++
++@pytest.mark.parametrize("batch_size", [1, 8])
++def test_native_residue_rows_batch_invariance(ubq_pose, batch_size):
++    from tmol.ops._score_utils import per_residue_block_pair_energies
++
++    device = ubq_pose.device
++    batch = PoseStackBuilder.from_poses([ubq_pose] * batch_size, device)
++    term = _elec_term(ubq_pose)
++    native = term.render_residue_scoring_module(batch)
++    dense = term.render_block_pair_scoring_module(batch)
++
++    coords = batch.coords.clone()
++    rows = native(coords)
++    reference = per_residue_block_pair_energies(dense(coords))
++    assert rows.shape == (1, batch_size, batch.max_n_blocks)
++
++    rtol, atol = (2e-5, 2e-5) if device.type == "cuda" else (1e-6, 2e-5)
++    torch.testing.assert_close(rows, reference, rtol=rtol, atol=atol)
++
++
++def test_residue_scoring_module_container(ubq_pose):
++    device = ubq_pose.device
++    term = _elec_term(ubq_pose)
++    native = term.render_residue_scoring_module(ubq_pose)
++
++    weights = torch.tensor([1.0], dtype=torch.float32, device=device)
++    container = tmol.score._score_function.ResidueScoringModule(weights, [native])
++
++    coords = ubq_pose.coords.clone()
++    lanes = container(coords, sum_terms=False)
++    assert lanes.shape == (1, 1, ubq_pose.max_n_blocks)
++    rtol, atol = (2e-5, 2e-5) if device.type == "cuda" else (0.0, 0.0)
++    torch.testing.assert_close(
++        lanes, native(coords) * weights.view(1, 1, 1), rtol=rtol, atol=atol
++    )
++    torch.testing.assert_close(
++        container(coords), lanes.sum(dim=0), rtol=rtol, atol=atol
++    )
+diff --git a/tmol/tests/score/hbond/test_residue_rows.py b/tmol/tests/score/hbond/test_residue_rows.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca0ba5305e23188caa0c471959b69176956b2eb3
+--- /dev/null
++++ b/tmol/tests/score/hbond/test_residue_rows.py
+@@ -0,0 +1,127 @@
++"""Hydrogen-bond per-residue (block-row) scoring: native operator guards.
++
++Mirrors tmol.tests.score.elec.test_residue_rows for the single-lane hbond
++term: row semantics, conservation, VJP, batch invariance.
++"""
++
++import pathlib
++
++import pytest
++import torch
++
++import tmol
++from tmol import PoseStackBuilder
++
++PDB_1UBQ = pathlib.Path(__file__).parents[3] / "tests" / "data" / "pdb" / "1ubq.pdb"
++
++
++@pytest.fixture
++def ubq_pose(torch_device):
++    from tmol.io._structure_io import pose_stack_from_file
++
++    return pose_stack_from_file(str(PDB_1UBQ), torch_device)
++
++
++def _hbond_term(pose):
++    score_function = tmol.beta2016_score_function(pose.device)
++    return next(
++        t
++        for t in score_function.all_terms()
++        if type(t).__name__ == "HBondEnergyTerm"
++    )
++
++
++def _rel_l2(a, b):
++    denom = b.norm().clamp_min(1e-30)
++    return (a - b).norm() / denom
++
++
++def test_native_residue_rows_match_dense(ubq_pose):
++    from tmol.ops._score_utils import per_residue_block_pair_energies
++
++    device = ubq_pose.device
++    term = _hbond_term(ubq_pose)
++    dense = term.render_block_pair_scoring_module(ubq_pose)
++    native = term.render_residue_scoring_module(ubq_pose)
++
++    coords = ubq_pose.coords.clone()
++    matrix = dense(coords)
++    reference = per_residue_block_pair_energies(matrix)
++    rows = native(coords)
++
++    assert rows.shape == reference.shape == (1, 1, ubq_pose.max_n_blocks)
++    rtol, atol = (2e-5, 2e-5) if device.type == "cuda" else (1e-4, 1e-3)
++    torch.testing.assert_close(rows, reference, rtol=rtol, atol=atol)
++
++    torch.testing.assert_close(
++        rows.sum(dim=-1), matrix.sum(dim=(-1, -2)), rtol=2e-5, atol=2e-5
++    )
++
++
++def test_native_residue_rows_vjp(ubq_pose):
++    device = ubq_pose.device
++    term = _hbond_term(ubq_pose)
++    native = term.render_residue_scoring_module(ubq_pose)
++    whole = term.render_whole_pose_scoring_module(ubq_pose)
++
++    coords = ubq_pose.coords.clone().requires_grad_(True)
++
++    def _grad(fn):
++        if coords.grad is not None:
++            coords.grad = None
++        out = fn(coords)
++        out.sum().backward()
++        return coords.grad.detach().clone()
++
++    def _native_grad(c):
++        return native(c).sum()
++
++    if device.type == "cuda":
++        ref_grad = _grad(lambda c: whole(c).sum())
++        ref_grad_repeat = _grad(lambda c: whole(c).sum())
++        nat_grad = _grad(_native_grad)
++        noise = _rel_l2(ref_grad_repeat, ref_grad)
++        assert _rel_l2(nat_grad, ref_grad) <= 2 * noise + 1e-6
++    else:
++        ref_grad = _grad(lambda c: whole(c).sum())
++        nat_grad = _grad(_native_grad)
++        torch.testing.assert_close(nat_grad, ref_grad, rtol=1e-5, atol=1e-5)
++
++
++@pytest.mark.parametrize("batch_size", [1, 8])
++def test_native_residue_rows_batch_invariance(ubq_pose, batch_size):
++    from tmol.ops._score_utils import per_residue_block_pair_energies
++
++    device = ubq_pose.device
++    batch = PoseStackBuilder.from_poses([ubq_pose] * batch_size, device)
++    term = _hbond_term(ubq_pose)
++    native = term.render_residue_scoring_module(batch)
++    dense = term.render_block_pair_scoring_module(batch)
++
++    coords = batch.coords.clone()
++    rows = native(coords)
++    reference = per_residue_block_pair_energies(dense(coords))
++    assert rows.shape == (1, batch_size, batch.max_n_blocks)
++
++    rtol, atol = (2e-5, 2e-5) if device.type == "cuda" else (1e-6, 2e-5)
++    torch.testing.assert_close(rows, reference, rtol=rtol, atol=atol)
++
++
++def test_residue_scoring_module_container(ubq_pose):
++    device = ubq_pose.device
++    term = _hbond_term(ubq_pose)
++    native = term.render_residue_scoring_module(ubq_pose)
++
++    weights = torch.tensor([1.0], dtype=torch.float32, device=device)
++    container = tmol.score._score_function.ResidueScoringModule(weights, [native])
++
++    coords = ubq_pose.coords.clone()
++    lanes = container(coords, sum_terms=False)
++    assert lanes.shape == (1, 1, ubq_pose.max_n_blocks)
++    rtol, atol = (2e-5, 2e-5) if device.type == "cuda" else (0.0, 0.0)
++    torch.testing.assert_close(
++        lanes, native(coords) * weights.view(1, 1, 1), rtol=rtol, atol=atol
++    )
++    torch.testing.assert_close(
++        container(coords), lanes.sum(dim=0), rtol=rtol, atol=atol
++    )
+diff --git a/tmol/tests/score/ljlk/test_residue_rows.py b/tmol/tests/score/ljlk/test_residue_rows.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd9d35690094d4374b8a1d433f9720a78415cd95
+--- /dev/null
++++ b/tmol/tests/score/ljlk/test_residue_rows.py
+@@ -0,0 +1,353 @@
++"""Per-residue (block-row) scoring semantics and regression guards.
++
++These tests lock the definition of "per-residue energy rows" used by the
++native residue-row reduction operator (L1a): for a rendered block-pair
++scorer, the weighted per-residue rows are
++
++    rows = scorer(coords, sum_terms=False).sum(dim=-1)
++
++i.e. a weighted sum over the second block index of the ``[n_score_types,
++n_poses, max_n_blocks, max_n_blocks]`` block-pair matrix.
++
++They also lock the VJP methodology used to accept the native operator:
++gradients through per-residue rows must match the dense-path gradients to
++within twice the dense path's own repeat-to-repeat fluctuation.
++"""
++
++import pytest
++import torch
++
++import tmol
++from tmol import PoseStackBuilder
++from tmol.tests.score.common import pose_stack_from_pdb_and_resnums
++
++import pathlib
++
++PDB_1UBQ = pathlib.Path(__file__).parents[3] / "tests" / "data" / "pdb" / "1ubq.pdb"
++
++
++@pytest.fixture
++def ubq_pose(torch_device):
++    from tmol.io._structure_io import pose_stack_from_file
++
++    return pose_stack_from_file(str(PDB_1UBQ), torch_device)
++
++
++def _dense_rows(scorer, coords):
++    """Weighted per-residue rows via the full block-pair matrix."""
++    return scorer(coords, sum_terms=False).sum(dim=-1)
++
++
++def _streaming_rows(scorer, coords):
++    """Per-term streaming reduction: weight-slice each term, row-sum, free."""
++    rows = []
++    offset = 0
++    for term in scorer.term_modules:
++        if type(term).__name__.startswith("ZeroTerm"):
++            # Skipping would misalign score-type lanes vs the dense concat.
++            zero = torch.zeros(
++                (term.shape[0], term.shape[1], term.shape[2]),
++                dtype=coords.dtype,
++                device=coords.device,
++            )
++            rows.append(zero)
++            offset += term.shape[0]
++            continue
++        scores = term(coords)
++        next_offset = offset + scores.shape[0]
++        rows.append(
++            (scores * scorer.weights.flatten()[offset:next_offset].view(-1, 1, 1, 1)).sum(
++                dim=-1
++            )
++        )
++        offset = next_offset
++    return torch.cat(rows, dim=0)
++
++
++def test_streaming_rows_equal_dense_rows(ubq_pose):
++    """The streaming definition is bitwise identical to dense row sums."""
++    scorer = tmol.beta2016_score_function(ubq_pose.device).render_block_pair_scoring_module(
++        ubq_pose
++    )
++    coords = ubq_pose.coords.clone().requires_grad_(False)
++
++    dense = _dense_rows(scorer, coords)
++    streaming = _streaming_rows(scorer, coords)
++    assert dense.shape == streaming.shape
++    # Same term outputs, same multiply, same reduction order per term.
++    torch.testing.assert_close(dense, streaming, rtol=0.0, atol=0.0)
++
++
++def test_block_pair_matrix_directionality(ubq_pose):
++    """Document the convention: rows are oriented (row block = first block).
++
++    Cells need not be symmetric: fa_sol/lk_ball is direction-dependent. The
++    per-residue row for block l is the oriented sum over its row, so the
++    native operator must attribute each pair to the row's leading block.
++    """
++    scorer = tmol.beta2016_score_function(ubq_pose.device).render_block_pair_scoring_module(
++        ubq_pose
++    )
++    matrix = scorer(ubq_pose.coords, sum_terms=False)
++    n_blocks = ubq_pose.max_n_blocks
++    assert ubq_pose.block_type_ind.shape[1] == n_blocks
++    assert matrix.shape[-1] >= n_blocks
++
++    # Padded block rows carry no interactions.
++    if matrix.shape[-1] > n_blocks:
++        torch.testing.assert_close(
++            matrix[..., n_blocks:, :],
++            torch.zeros_like(matrix[..., n_blocks:, :]),
++            rtol=0.0,
++            atol=0.0,
++        )
++        torch.testing.assert_close(
++            matrix[..., :, n_blocks:],
++            torch.zeros_like(matrix[..., :, n_blocks:]),
++            rtol=0.0,
++            atol=0.0,
++        )
++
++    # Total energy is preserved: full-matrix sum == whole-pose total lanes.
++    whole = tmol.beta2016_score_function(ubq_pose.device).render_whole_pose_scoring_module(
++        ubq_pose
++    )
++    totals = whole(ubq_pose.coords, sum_terms=False)
++    torch.testing.assert_close(
++        matrix.sum(dim=(-1, -2)), totals, rtol=2e-5, atol=2e-5
++    )
++
++
++def test_heterogeneous_batch_rows(ubq_pose):
++    """Padded blocks in a mixed-size batch produce zero rows; real rows match."""
++    small = pose_stack_from_pdb_and_resnums(str(PDB_1UBQ), ubq_pose.device, [(0, 30)])
++    batch = PoseStackBuilder.from_poses([small, ubq_pose], ubq_pose.device)
++    scorer = tmol.beta2016_score_function(batch.device).render_block_pair_scoring_module(
++        batch
++    )
++    coords = batch.coords.clone()
++    rows = _dense_rows(scorer, coords)
++    assert rows.shape == (scorer.weights.numel(), 2, batch.max_n_blocks)
++
++    n_small = small.max_n_blocks
++    # Pose 0 is 30 blocks; anything beyond is padding for that pose.
++    torch.testing.assert_close(
++        rows[:, 0, n_small:],
++        torch.zeros_like(rows[:, 0, n_small:]),
++        rtol=0.0,
++        atol=0.0,
++    )
++    # Real rows must equal the standalone pose's rows.
++    solo_scorer = tmol.beta2016_score_function(
++        small.device
++    ).render_block_pair_scoring_module(small)
++    solo_rows = _dense_rows(solo_scorer, small.coords.clone())
++    # Cross-build comparison accumulates in a different neighbor order, so
++    # allow float32 reduction noise; within a batch stays bitwise.
++    torch.testing.assert_close(
++        rows[:, 0, :n_small], solo_rows[:, 0], rtol=1e-6, atol=1e-6
++    )
++
++
++def _cotangent_like(reference, seed=173):
++    gen = torch.Generator(device="cpu").manual_seed(seed)
++    cot = torch.randn(reference.shape, generator=gen, dtype=torch.float32)
++    return cot.to(reference.device)
++
++
++def _rel_l2(a, b):
++    denom = b.norm().clamp_min(1e-30)
++    return (a - b).norm() / denom
++
++
++def test_vjp_rows_match_dense(ubq_pose):
++    """Autograd through streaming rows equals the dense-path VJP to within
++    twice its own repeat-to-repeat fluctuation."""
++    device = ubq_pose.device
++    scorer = tmol.beta2016_score_function(device).render_block_pair_scoring_module(
++        ubq_pose
++    )
++
++    coords = ubq_pose.coords.clone().requires_grad_(True)
++    cot = _cotangent_like(_dense_rows(scorer, coords))
++
++    def _grad(fn):
++        if coords.grad is not None:
++            coords.grad = None
++        rows = fn(coords)
++        rows.backward(cot)
++        return coords.grad.detach().clone()
++
++    dense_grad = _grad(lambda c: _dense_rows(scorer, c))
++    dense_grad_repeat = _grad(lambda c: _dense_rows(scorer, c))
++    streaming_grad = _grad(lambda c: _streaming_rows(scorer, c))
++
++    noise = _rel_l2(dense_grad_repeat, dense_grad)
++    assert _rel_l2(streaming_grad, dense_grad) <= 2 * noise + 1e-12
++
++
++@pytest.mark.parametrize("batch_size", [1, 8])
++def test_batch_invariance_rows(ubq_pose, batch_size):
++    """B copies of one structure give identical per-copy rows.
++
++    Batching must duplicate the topology via PoseStackBuilder; stacking
++    coords alone leaves topology tensors describing one pose and the ops
++    assert on the mismatch.
++    """
++    batch = PoseStackBuilder.from_poses([ubq_pose] * batch_size, ubq_pose.device)
++    scorer = tmol.beta2016_score_function(ubq_pose.device).render_block_pair_scoring_module(
++        batch
++    )
++    rows = _dense_rows(scorer, batch.coords.clone())
++    assert rows.shape == (scorer.weights.numel(), batch_size, *rows.shape[2:])
++    torch.testing.assert_close(
++        rows[:, 0], rows[:, batch_size - 1], rtol=0.0, atol=0.0
++    )
++
++
++# ---------------------------------------------------------------------------
++# Native residue-row operator (L1a)
++#
++# The native path must reproduce the canonical reconciliation semantics of
++# tmol.ops._score_utils.per_residue_block_pair_energies: each block receives
++# its whole diagonal (intra) subtotal plus half of every off-diagonal block
++# pair subtotal it participates in.
++# ---------------------------------------------------------------------------
++
++
++def _ljlk_term(pose):
++    score_function = tmol.beta2016_score_function(pose.device)
++    return next(
++        t
++        for t in score_function.all_terms()
++        if type(t).__name__ == "LJLKEnergyTerm"
++    )
++
++
++def _native_row_tolerances(device):
++    # CPU rows accumulate serially in float32; CUDA rows accumulate via
++    # atomics in a nondeterministic order. Both are compared against the
++    # torch reduction of the identical float32 pair cells.
++    if device.type == "cuda":
++        return 2e-5, 2e-5
++    return 1e-4, 1e-3
++
++
++def test_native_residue_rows_match_dense(ubq_pose):
++    from tmol.ops._score_utils import per_residue_block_pair_energies
++
++    device = ubq_pose.device
++    term = _ljlk_term(ubq_pose)
++    dense = term.render_block_pair_scoring_module(ubq_pose)
++    native = term.render_residue_scoring_module(ubq_pose)
++
++    coords = ubq_pose.coords.clone()
++    matrix = dense(coords)
++    reference = per_residue_block_pair_energies(matrix)
++    rows = native(coords)
++
++    assert rows.shape == reference.shape == (3, 1, ubq_pose.max_n_blocks)
++    rtol, atol = _native_row_tolerances(device)
++    torch.testing.assert_close(rows, reference, rtol=rtol, atol=atol)
++
++    # Rows reconcile with the pairwise totals, mirroring the dense-path
++    # reconciliation test upstream of the native operator.
++    torch.testing.assert_close(
++        rows.sum(dim=-1), matrix.sum(dim=(-1, -2)), rtol=2e-5, atol=2e-5
++    )
++
++
++def test_native_residue_rows_vjp(ubq_pose):
++    device = ubq_pose.device
++    term = _ljlk_term(ubq_pose)
++    native = term.render_residue_scoring_module(ubq_pose)
++    whole = term.render_whole_pose_scoring_module(ubq_pose)
++
++    coords = ubq_pose.coords.clone().requires_grad_(True)
++
++    def _grad(fn):
++        if coords.grad is not None:
++            coords.grad = None
++        out = fn(coords)
++        out.sum().backward()
++        return coords.grad.detach().clone()
++
++    def _native_grad(c):
++        rows = native(c)
++        return rows.sum()
++
++    if device.type == "cuda":
++        # Sum-of-rows is mathematically the whole-pose total, so autograd
++        # through the native rows must match the whole-pose VJP to within
++        # twice its own repeat-to-repeat fluctuation.
++        ref_grad = _grad(lambda c: whole(c).sum())
++        ref_grad_repeat = _grad(lambda c: whole(c).sum())
++        nat_grad = _grad(_native_grad)
++        noise = _rel_l2(ref_grad_repeat, ref_grad)
++        # Whole-pose and residue-fold backwards reduce in different
++        # topologies, so allow a float32 cross-path slack beyond the
++        # repeat noise; a wrong pair-split factor would err at O(1).
++        assert _rel_l2(nat_grad, ref_grad) <= 2 * noise + 1e-6
++    else:
++        ref_grad = _grad(lambda c: whole(c).sum())
++        nat_grad = _grad(_native_grad)
++        torch.testing.assert_close(nat_grad, ref_grad, rtol=1e-5, atol=1e-5)
++
++
++@pytest.mark.parametrize("batch_size", [1, 8])
++def test_native_residue_rows_batch_invariance(ubq_pose, batch_size):
++    """Native rows for B copies of one structure match per copy."""
++    from tmol.ops._score_utils import per_residue_block_pair_energies
++
++    device = ubq_pose.device
++    batch = PoseStackBuilder.from_poses([ubq_pose] * batch_size, device)
++    term = _ljlk_term(ubq_pose)
++    native = term.render_residue_scoring_module(batch)
++    dense = term.render_block_pair_scoring_module(batch)
++
++    coords = batch.coords.clone()
++    rows = native(coords)
++    reference = per_residue_block_pair_energies(dense(coords))
++    assert rows.shape == (3, batch_size, batch.max_n_blocks)
++
++    # Native rows accumulate serially in float32 on CPU, in a
++    # nondeterministic atomic order on CUDA; the reference reduces the same
++    # float32 pair cells in torch's order, so both devices need tolerance.
++    rtol, atol = (2e-5, 2e-5) if device.type == "cuda" else (1e-6, 2e-5)
++    torch.testing.assert_close(rows, reference, rtol=rtol, atol=atol)
++
++
++def test_score_function_residue_render_is_opt_in(ubq_pose):
++    """Non-participating terms fail loudly instead of returning wrong rows.
++
++    Only the LJ/LK term implements residue-row rendering; a score function
++    whose enabled terms include any other non-zero term must refuse to
++    render rather than silently dropping those terms' contributions.
++    """
++    score_function = tmol.beta2016_score_function(ubq_pose.device)
++    with pytest.raises(NotImplementedError):
++        score_function.render_residue_scoring_module(ubq_pose)
++
++
++def test_residue_scoring_module_container(ubq_pose):
++    device = ubq_pose.device
++    term = _ljlk_term(ubq_pose)
++    native = term.render_residue_scoring_module(ubq_pose)
++
++    weights = torch.tensor([0.5, 1.0, 2.0], dtype=torch.float32, device=device)
++    container = tmol.score._score_function.ResidueScoringModule(weights, [native])
++
++    coords = ubq_pose.coords.clone()
++    lanes = container(coords, sum_terms=False)
++    assert lanes.shape == (3, 1, ubq_pose.max_n_blocks)
++    # A second native call re-reduces in a different order on CUDA.
++    rtol, atol = (2e-5, 2e-5) if device.type == "cuda" else (0.0, 0.0)
++    torch.testing.assert_close(
++        lanes,
++        native(coords) * weights.view(3, 1, 1),
++        rtol=rtol,
++        atol=atol,
++    )
++    torch.testing.assert_close(
++        container(coords), lanes.sum(dim=0), rtol=rtol, atol=atol
++    )
+diff --git a/tmol/tests/score/lk_ball/test_residue_rows.py b/tmol/tests/score/lk_ball/test_residue_rows.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e40c64a78f74cb5d7acf43f829479a5d6c27134
+--- /dev/null
++++ b/tmol/tests/score/lk_ball/test_residue_rows.py
+@@ -0,0 +1,136 @@
++"""LK-ball per-residue (block-row) scoring: native operator guards.
++
++Mirrors tmol.tests.score.elec.test_residue_rows for the four-channel
++lk_ball term: row semantics, conservation, VJP, batch invariance.
++"""
++
++import pathlib
++
++import pytest
++import torch
++
++import tmol
++from tmol import PoseStackBuilder
++
++PDB_1UBQ = pathlib.Path(__file__).parents[3] / "tests" / "data" / "pdb" / "1ubq.pdb"
++
++
++@pytest.fixture
++def ubq_pose(torch_device):
++    from tmol.io._structure_io import pose_stack_from_file
++
++    pose = pose_stack_from_file(str(PDB_1UBQ), torch_device)
++    _lk_ball_term(pose).setup_poses(pose)
++    return pose
++
++
++def _lk_ball_term(pose):
++    score_function = tmol.beta2016_score_function(pose.device)
++    return next(
++        t
++        for t in score_function.all_terms()
++        if type(t).__name__ == "LKBallEnergyTerm"
++    )
++
++
++def _rel_l2(a, b):
++    denom = b.norm().clamp_min(1e-30)
++    return (a - b).norm() / denom
++
++
++def test_native_residue_rows_match_dense(ubq_pose):
++    from tmol.ops._score_utils import per_residue_block_pair_energies
++
++    device = ubq_pose.device
++    term = _lk_ball_term(ubq_pose)
++    dense = term.render_block_pair_scoring_module(ubq_pose)
++    native = term.render_residue_scoring_module(ubq_pose)
++
++    coords = ubq_pose.coords.clone()
++    matrix = dense(coords)
++    reference = per_residue_block_pair_energies(matrix)
++    rows = native(coords)
++
++    n_terms = reference.shape[0]
++    assert rows.shape == reference.shape == (
++        n_terms,
++        1,
++        ubq_pose.max_n_blocks,
++    )
++    rtol, atol = (2e-5, 2e-5) if device.type == "cuda" else (1e-4, 1e-3)
++    torch.testing.assert_close(rows, reference, rtol=rtol, atol=atol)
++
++    torch.testing.assert_close(
++        rows.sum(dim=-1), matrix.sum(dim=(-1, -2)), rtol=2e-5, atol=2e-5
++    )
++
++
++def test_native_residue_rows_vjp(ubq_pose):
++    device = ubq_pose.device
++    term = _lk_ball_term(ubq_pose)
++    native = term.render_residue_scoring_module(ubq_pose)
++    whole = term.render_whole_pose_scoring_module(ubq_pose)
++
++    coords = ubq_pose.coords.clone().requires_grad_(True)
++
++    def _grad(fn):
++        if coords.grad is not None:
++            coords.grad = None
++        out = fn(coords)
++        out.sum().backward()
++        return coords.grad.detach().clone()
++
++    def _native_grad(c):
++        return native(c).sum()
++
++    if device.type == "cuda":
++        ref_grad = _grad(lambda c: whole(c).sum())
++        ref_grad_repeat = _grad(lambda c: whole(c).sum())
++        nat_grad = _grad(_native_grad)
++        noise = _rel_l2(ref_grad_repeat, ref_grad)
++        assert _rel_l2(nat_grad, ref_grad) <= 2 * noise + 1e-6
++    else:
++        ref_grad = _grad(lambda c: whole(c).sum())
++        nat_grad = _grad(_native_grad)
++        torch.testing.assert_close(nat_grad, ref_grad, rtol=1e-5, atol=1e-5)
++
++
++@pytest.mark.parametrize("batch_size", [1, 8])
++def test_native_residue_rows_batch_invariance(ubq_pose, batch_size):
++    from tmol.ops._score_utils import per_residue_block_pair_energies
++
++    device = ubq_pose.device
++    batch = PoseStackBuilder.from_poses([ubq_pose] * batch_size, device)
++    term = _lk_ball_term(ubq_pose)
++    term.setup_poses(batch)
++    native = term.render_residue_scoring_module(batch)
++    dense = term.render_block_pair_scoring_module(batch)
++
++    coords = batch.coords.clone()
++    rows = native(coords)
++    reference = per_residue_block_pair_energies(dense(coords))
++    assert rows.shape == (reference.shape[0], batch_size, batch.max_n_blocks)
++
++    rtol, atol = (2e-5, 2e-5) if device.type == "cuda" else (1e-6, 2e-5)
++    torch.testing.assert_close(rows, reference, rtol=rtol, atol=atol)
++
++
++def test_residue_scoring_module_container(ubq_pose):
++    device = ubq_pose.device
++    term = _lk_ball_term(ubq_pose)
++    native = term.render_residue_scoring_module(ubq_pose)
++
++    coords = ubq_pose.coords.clone()
++    weights = torch.ones(
++        native(coords).shape[0], dtype=torch.float32, device=device
++    )
++    container = tmol.score._score_function.ResidueScoringModule(weights, [native])
++    lanes = container(coords, sum_terms=False)
++    assert lanes.shape == native(coords).shape
++    rtol, atol = (2e-5, 2e-5) if device.type == "cuda" else (0.0, 0.0)
++    torch.testing.assert_close(
++        lanes, native(coords) * weights.view(-1, 1, 1), rtol=rtol, atol=atol
++    )
++    torch.testing.assert_close(
++        container(coords), lanes.sum(dim=0), rtol=rtol, atol=atol
++    )

@@ -1,0 +1,13 @@
+Tracing local electrostatic scores to individual atoms in tmol
+Zhicheng Du and Lan Ma · Tsinghua Shenzhen International Graduate School, Tsinghua University
+
+The authors developed the readout, query tools and evidence viewer. The native
+kernel uses the electrostatic potential from tmol (RosettaCommons; Institute for
+Protein Design, University of Washington). The scorer patch and the translated
+reference retain the upstream terms in licenses/LICENSE.tmol. Original code is
+distributed under LICENSE. Cite upstream tmol together with this software.
+
+The illustration shows PDB 1MBO and measurements on the deposited and PDB-REDO
+models. Archive entries, experimental source identifiers and attribution for
+reused data are recorded in docs/REPRODUCTION.md. The code license applies to
+our software; source databases retain their own attribution and terms.

@@ -1,0 +1,49 @@
+panel,component,status,endpoints,net_missed,sign_mass_missed
+original,1MBN-HEM,ok,426,0,0
+original,13DZ-NAP,ok,472,1,0
+original,31FR-A1J88,ok,259,1,0
+original,12GC-A1DB3,ok,100,0,0
+original,1HRC-HEC,ok,459,0,0
+original,4HHB-HEM,ok,455,1,0
+original,4HHB-PO4,refused,,,
+original,2FOX-FMN,ok,272,0,0
+original,3GRS-FAD,ok,598,0,0
+original,4CPV-CA,ok,5,0,0
+original,1CA2-ZN,ok,5,0,0
+original,1EMA-CRO,ok,229,1,0
+original,9T85-FAD,ok,475,1,0
+original,9SAD-SF4,empty,,,
+original,36ZI-B12,ok,411,1,0
+original,13EA-NAP,ok,479,1,0
+original,31DE-FMN,ok,222,0,0
+original,9WRT-MG,ok,7,0,0
+original,1CLL-CA,ok,3,,
+original,2HHB-HEM,ok,448,1,0
+original,3HS4-AZM,ok,148,0,0
+original,1A6G-HEM,ok,471,0,0
+reporter,6D0T-38E,no deposited target,,,
+reporter,6CZJ-38E,no deposited target,,,
+reporter,6CZG-38E,no deposited target,,,
+reporter,6CZH-38E,checked,224,0,0
+reporter,6CZI-38E,checked,223,1,0
+reporter,6OHH-38E,checked,233,2,0
+reporter,8U5W-merocyanine dye,no deposited target,,,
+reporter,8U1A-merocyanine dye,no deposited target,,,
+reporter,9PVL-A1DMM,no deposited target,,,
+reporter,11MQ-A1DMM,checked,286,0,0
+pigment,1CBQ-REA,no deposited target,,,
+pigment,1CBR-REA,checked,201,0,0
+pigment,1CBS-REA,checked,191,0,0
+pigment,1GKA-AXT,checked,427,1,0
+pigment,2FR3-REA,checked,201,0,0
+pigment,2FRS-REA,no deposited target,,,
+pigment,2FS6-REA,no deposited target,,,
+pigment,2FS7-REA,no deposited target,,,
+pigment,2VUE-BLR,no deposited target,,,
+pigment,2VUF-BLR,no deposited target,,,
+pigment,3MG1-ECH,checked,365,1,0
+pigment,3MG2-ECH,checked,362,1,0
+pigment,3MG3-ECH,checked,372,0,0
+pigment,4I3B-BLR,checked,422,0,0
+pigment,4I3C-BLR,checked,417,1,0
+pigment,4I3D-BLR,checked,389,0,0

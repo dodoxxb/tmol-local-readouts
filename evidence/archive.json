@@ -1,0 +1,11 @@
+{
+  "filename": "tmol-local-readouts-evidence-v1.4.2.zip",
+  "bytes": 20154447,
+  "sha256": "890aef666827bfa339432eb3bab8c84f93340d1e83a12c2907832662d04383e2",
+  "snapshots": 34,
+  "groups": {
+    "original": 20,
+    "reporter": 4,
+    "pigment": 10
+  }
+}

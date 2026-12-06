@@ -1,0 +1,237 @@
+{
+  "selection": "within 1MBO choose the reversal with the largest smaller absolute gap",
+  "pair": {
+    "first": [
+      "A",
+      96,
+      "",
+      "LYS"
+    ],
+    "second": [
+      "A",
+      138,
+      "",
+      "PHE"
+    ],
+    "gap_original": 0.09710323810577393,
+    "gap_redo": -0.09865831583738327
+  },
+  "models": {
+    "original": {
+      "digest": "74e4c55124cda768796f3f448a442365c2a111ddfa90dd052b3516b30898d496",
+      "identity": {
+        "verified": true,
+        "heavy_atoms": 43,
+        "max_site_A": 1.8876739465332368e-06,
+        "key": [
+          "A",
+          155,
+          "",
+          "HEM",
+          "C"
+        ]
+      },
+      "sites": [
+        {
+          "site": [
+            "A",
+            96,
+            "",
+            "LYS"
+          ],
+          "table_score": -0.21406802535057068,
+          "endpoint_sum": -0.21406803652644157,
+          "endpoints": {
+            "CGA": 0.0050699133425951,
+            "O1A": -0.2200508713722229,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HAD1": 9.313225746154785e-10,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HAD2": 0.0009129205718636513
+          },
+          "direct_errors": {
+            "value_max": 5.596707203237017e-08,
+            "gradient_max": 1.4087689625963407e-07,
+            "gradient_relative_l2": 4.957846358799461e-07,
+            "passed": true
+          },
+          "masked_errors": {
+            "value_max": 5.596707203237017e-08,
+            "gradient_max": 1.4087689625963407e-07,
+            "gradient_relative_l2": 4.941136328345113e-07,
+            "passed": true
+          }
+        },
+        {
+          "site": [
+            "A",
+            138,
+            "",
+            "PHE"
+          ],
+          "table_score": -0.11696478724479675,
+          "endpoint_sum": -0.11696483660489321,
+          "endpoints": {
+            "C1B": 0.01421340461820364,
+            "NB": -0.004562314599752426,
+            "C4B": 0.02729853056371212,
+            "CHC": -0.006971035152673721,
+            "C3B": -0.039131101220846176,
+            "CAB": -0.05642867088317871,
+            "CBB": -0.053619384765625,
+            "C2B": -0.009883319959044456,
+            "CMB": -0.13350734114646912,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HCHC": 0.02068207785487175,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HCAB": 0.038444314152002335,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HBB1": 0.005751710385084152,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HBB2": 0.010334243066608906,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HMB1": 0.041584163904190063,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HMB2": 0.008033338002860546,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HMB3": 0.020796548575162888
+          },
+          "direct_errors": {
+            "value_max": 6.841956230740909e-08,
+            "gradient_max": 1.165279419346188e-07,
+            "gradient_relative_l2": 3.4793860595510726e-07,
+            "passed": true
+          },
+          "masked_errors": {
+            "value_max": 6.841956230740909e-08,
+            "gradient_max": 1.463302643223141e-07,
+            "gradient_relative_l2": 4.0022357285050817e-07,
+            "passed": true
+          }
+        }
+      ]
+    },
+    "redo": {
+      "digest": "d2b8c5ff385fe8417749f0938822a27f5c9085266aa9d2330f9144bb32c729be",
+      "identity": {
+        "verified": true,
+        "heavy_atoms": 43,
+        "max_site_A": 1.870120076339394e-06,
+        "key": [
+          "A",
+          155,
+          "",
+          "HEM",
+          "C"
+        ]
+      },
+      "sites": [
+        {
+          "site": [
+            "A",
+            96,
+            "",
+            "LYS"
+          ],
+          "table_score": -0.060995183885097504,
+          "endpoint_sum": -0.060995176900178194,
+          "endpoints": {
+            "CGA": 0.005855618044734001,
+            "O1A": -0.07259757071733475,
+            "O2A": -0.0004404038190841675,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HAD1": 0.0027637029998004436,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HAD2": 0.003423476591706276
+          },
+          "direct_errors": {
+            "value_max": 1.53939322400376e-08,
+            "gradient_max": 3.2064095795147907e-08,
+            "gradient_relative_l2": 2.721496507573189e-07,
+            "passed": true
+          },
+          "masked_errors": {
+            "value_max": 1.53939322400376e-08,
+            "gradient_max": 3.2064095795147907e-08,
+            "gradient_relative_l2": 2.69035620537847e-07,
+            "passed": true
+          }
+        },
+        {
+          "site": [
+            "A",
+            138,
+            "",
+            "PHE"
+          ],
+          "table_score": -0.15965349972248077,
+          "endpoint_sum": -0.15965347178280354,
+          "endpoints": {
+            "C1B": 0.016576938331127167,
+            "NB": -0.0067151859402656555,
+            "C4B": 0.029671810567378998,
+            "CHC": -0.00738612562417984,
+            "C3B": -0.04513325169682503,
+            "CAB": -0.07331714779138565,
+            "CBB": -0.09128554165363312,
+            "C2B": -0.010823573917150497,
+            "CMB": -0.16247645020484924,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HCHC": 0.017221545800566673,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HCAB": 0.04706341028213501,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HBB1": 0.014284994453191757,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HBB2": 0.015354752540588379,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HMB1": 0.051168475300073624,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HMB2": 0.013544023036956787,
+            "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HMB3": 0.0325978547334671
+          },
+          "direct_errors": {
+            "value_max": 4.824275692816293e-08,
+            "gradient_max": 2.376435494499951e-07,
+            "gradient_relative_l2": 4.256420846360576e-07,
+            "passed": true
+          },
+          "masked_errors": {
+            "value_max": 4.824275692816293e-08,
+            "gradient_max": 1.4823658228690917e-07,
+            "gradient_relative_l2": 2.9065670954413816e-07,
+            "passed": true
+          }
+        }
+      ]
+    }
+  },
+  "endpoint_deltas": [
+    {
+      "site": [
+        "A",
+        96,
+        "",
+        "LYS"
+      ],
+      "difference": {
+        "CGA": 0.0007857047021389008,
+        "O1A": 0.14745330065488815,
+        "O2A": -0.0004404038190841675,
+        "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HAD1": 0.002763702068477869,
+        "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HAD2": 0.0025105560198426247
+      },
+      "largest_absolute_change": "O1A"
+    },
+    {
+      "site": [
+        "A",
+        138,
+        "",
+        "PHE"
+      ],
+      "difference": {
+        "C1B": 0.0023635337129235268,
+        "C2B": -0.000940253958106041,
+        "C3B": -0.006002150475978851,
+        "C4B": 0.0023732800036668777,
+        "CAB": -0.01688847690820694,
+        "CBB": -0.03766615688800812,
+        "CHC": -0.0004150904715061188,
+        "CMB": -0.028969109058380127,
+        "NB": -0.0021528713405132294,
+        "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HBB1": 0.008533284068107605,
+        "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HBB2": 0.005020509473979473,
+        "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HCAB": 0.008619096130132675,
+        "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HCHC": -0.0034605320543050766,
+        "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HMB1": 0.00958431139588356,
+        "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HMB2": 0.005510685034096241,
+        "prepared/HEM:metal_NB:metal_ND:metal_NC:metal_NA/HMB3": 0.011801306158304214
+      },
+      "largest_absolute_change": "CBB"
+    }
+  ]
+}

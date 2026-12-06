@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: "Please cite this article, the upstream tmol paper and the deposited structures used."
+title: "Tracing local electrostatic scores to individual atoms in tmol"
+type: software
+version: 1.4.2
+date-released: "2026-12-06"
+authors:
+  - family-names: Du
+    given-names: Zhicheng
+  - family-names: Ma
+    given-names: Lan
+license: BSD-3-Clause

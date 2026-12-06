@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#162d32">
+  <meta name="description" content="Explore component identity, energy readouts and reproducibility checks for archived tmol electrostatic scores.">
+  <title>Local energy readouts · tmol evidence explorer</title>
+  <link rel="stylesheet" href="./style.css">
+  <script defer src="./evidence.js"></script>
+  <script defer src="./report-schema.js"></script>
+  <script defer src="./app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to evidence</a>
+<header class="mast">
+  <div class="wrap topline">
+    <a class="wordmark" href="#main" aria-label="tmol readout explorer home">Readout explorer <span>/</span> <b>for tmol</b></a>
+    <nav aria-label="Evidence sections">
+      <a href="#refinement">Refinement</a><a href="#archive">Structures</a><a href="#precision">Precision</a><a href="#report">Issue report</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap" id="main">
+  <noscript><p>This explorer needs JavaScript to read the bundled evidence and draw its charts.</p></noscript>
+  <p id="load-error" role="alert" hidden></p>
+  <div class="intro">
+    <h1>Local energy readouts</h1>
+    <p>Follow a local electrostatic score from a deposited component to its prepared atoms, then compare the result across models and devices.</p>
+    <div class="summary" aria-label="Scope of the archived component panel">
+      <span><strong id="total-cases">—</strong> component requests</span>
+      <span><strong id="total-queries">—</strong> CPU endpoint queries</span>
+    </div>
+  </div>
+
+  <section class="feature" id="refinement" aria-labelledby="refinement-title">
+    <div class="plot-panel">
+      <div class="panel-head">
+        <div><span class="context">1MBO / HEM · Chain A</span><h2 id="refinement-title">A heme partner changes rank</h2></div>
+        <div class="segmented" role="group" aria-label="Chart score scale">
+          <button type="button" id="absolute-mode" aria-pressed="true">Magnitude</button>
+          <button type="button" id="signed-mode" aria-pressed="false">Signed</button>
+        </div>
+      </div>
+      <p id="chart-unit" class="units">Absolute electrostatic score · unweighted units</p>
+      <div class="plot-wrap"><canvas id="refinement-chart" aria-hidden="true"></canvas></div>
+      <div class="plot-footer">
+        <div id="chart-legend" class="legend" aria-label="Residues"></div>
+        <details class="data-details"><summary>Data table</summary>
+          <table><caption class="sr-only">Unweighted electrostatic scores on the selected scale</caption>
+            <thead><tr><th scope="col">Residue</th><th scope="col">Deposited</th><th scope="col">PDB-REDO</th></tr></thead>
+            <tbody id="model-table"></tbody>
+          </table>
+        </details>
+      </div>
+    </div>
+    <aside class="feature-note">
+      <span class="context">Atom-level readout</span>
+      <div class="atom-display" aria-hidden="true"><span id="atom-symbol">O1A</span></div>
+      <h3>Where the difference appears</h3>
+      <p id="atom-explanation"></p>
+      <div class="note-rule"></div>
+      <p class="small">The comparison uses two prepared archive models. It locates a score change within the electrostatic term; its cause requires a separate preparation control.</p>
+    </aside>
+  </section>
+
+  <section class="section" id="archive" aria-labelledby="archive-title">
+    <div class="section-head"><div><span class="context">Component panel</span><h2 id="archive-title">Inspect a structure</h2></div>
+      <p>Check whether an occurrence was admitted, how many endpoints the block-pair table resolves, and how a fixed input replays.</p>
+    </div>
+    <div class="case-card">
+      <div class="case-controls">
+        <div class="field"><label for="case-filter">Admission</label><div class="select-wrap"><select id="case-filter">
+          <option value="all">All requests</option><option value="ok">Eligible endpoints</option><option value="refused">Refused occurrence</option><option value="empty">No eligible endpoints</option>
+        </select></div></div>
+        <div class="field"><label for="case-select">Structure and component</label><div class="select-wrap"><select id="case-select"></select></div></div>
+      </div>
+      <div id="case-view" aria-live="polite" aria-atomic="true">
+        <div class="case-heading"><h3 id="case-title"></h3><span class="case-status" id="case-status"></span></div>
+        <p id="case-reason"></p>
+        <dl class="case-metrics">
+          <div><dt>CPU endpoints</dt><dd id="case-queries"></dd></div>
+          <div><dt>Unresolved from table</dt><dd id="case-lost"></dd></div>
+          <div><dt>Independent layout</dt><dd id="case-layout"></dd></div>
+          <div><dt>Fixed-input replay</dt><dd id="case-replay"></dd></div>
+        </dl>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="precision" aria-labelledby="precision-title">
+    <div class="section-head"><div><span class="context">Numerical audit</span><h2 id="precision-title">Which ranks need a second look?</h2></div>
+      <p>Selective double-precision review revisits close scores. The held-out comparison uses full double precision as the reference ordering.</p>
+    </div>
+    <div class="precision-controls">
+      <div class="segmented" role="group" aria-label="Score representation">
+        <button type="button" id="rank-raw" aria-pressed="true">Raw CPU FP32</button>
+        <button type="button" id="rank-rounded" aria-pressed="false">Four-decimal export</button>
+      </div>
+      <span id="representation-description"></span>
+    </div>
+    <div class="rank-card" aria-live="polite">
+      <div class="review-summary">
+        <div class="audit-heading">Endpoints reviewed</div>
+        <div class="big-ratio"><strong id="rank-reviewed">—</strong> <span id="rank-total"></span></div>
+        <div class="meter" aria-hidden="true"><span id="review-meter"></span></div>
+        <p id="review-rate"></p>
+      </div>
+      <div>
+        <table class="rank-table">
+          <caption id="rank-context">Held-out pair comparisons</caption>
+          <thead><tr><th scope="col">Evaluation</th><th scope="col">Order disagreements</th></tr></thead>
+          <tbody><tr><th scope="row">Before review</th><td id="rank-before">—</td></tr>
+            <tr><th scope="row">After selective review</th><td id="rank-after">—</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="report" aria-labelledby="report-title">
+    <div class="section-head"><div><span class="context">Fixed-input replay</span><h2 id="report-title">A reproducible issue report</h2></div>
+      <p>Open a saved report to inspect its replay inputs, or download the bundled example for a maintainer. Files stay in this browser.</p>
+    </div>
+    <div class="report-card">
+      <div class="report-main">
+        <div class="audit-heading">Selected report</div>
+        <h3 id="report-name">Bundled example</h3>
+        <p id="report-status" role="status" aria-live="polite"></p>
+        <dl class="case-metrics report-metrics" id="report-metrics" hidden>
+          <div><dt>Source component</dt><dd id="report-component"></dd></div>
+          <div><dt>Atoms / queries</dt><dd id="report-size"></dd></div>
+          <div><dt>Recorded backend</dt><dd id="report-backend"></dd></div>
+          <div><dt>Recorded vs. reference, max. Δ</dt><dd id="report-delta"></dd></div>
+        </dl>
+        <div class="actions">
+          <button class="primary" id="run-replay" type="button">Replay in browser</button>
+          <button class="secondary" id="export-report" type="button">Download report</button>
+          <button class="secondary" id="open-report" type="button">Open local JSON</button>
+          <input type="file" id="file-input" accept=".json,application/json" hidden>
+          <button class="text-button" id="reset-report" type="button" hidden>Restore example</button>
+        </div>
+        <div id="browser-replay" class="browser-replay" role="status" aria-live="polite" hidden>
+          <h4 id="replay-verdict"></h4>
+          <p id="replay-differences"></p>
+        </div>
+        <p id="report-error" class="error" role="alert" hidden></p>
+      </div>
+      <details class="payload"><summary>Inspect report JSON</summary><pre id="report-preview" tabindex="0"></pre></details>
+    </div>
+  </section>
+</main>
+<footer class="wrap"><span>Local readouts for tmol · Du and Ma</span><span><a href="#report">Replay the example</a> · <a href="https://github.com/RosettaCommons/tmol">Upstream tmol</a></span></footer>
+</body>
+</html>
